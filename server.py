@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Small standard-library cab booking web app for local MVP use."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import hashlib, hmac, json, math, os, re, secrets, sqlite3, time
+from datetime import datetime, date, time as dt_time, timedelta
+from zoneinfo import ZoneInfo
+from urllib.parse import urlparse, parse_qs
+
+ROOT = Path(__file__).resolve().parent
+DB = Path(os.environ.get("CAB_DB", ROOT / "cab_booking.sqlite"))
+PORT = int(os.environ.get("PORT", "8000"))
+HOST = os.environ.get("HOST", "127.0.0.1")
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+ADMIN_PASSWORD = os.environ.get("CAB_ADMIN_PASSWORD", "")
+LOCAL_TZ = ZoneInfo("Asia/Kolkata")
+FARE_RULES = {"sedan": {"base": 100, "city_per_km": 24, "outstation_per_km": 14}, "suv": {"base": 115, "city_per_km": 28, "outstation_per_km": 19}, "ev": {"base": 100, "city_per_km": 24, "outstation_per_km": 15}}
+LOCATION_COORDS = {"Indiranagar": (12.9784,77.6408), "MG Road": (12.9756,77.6066), "Koramangala": (12.9352,77.6245), "Whitefield": (12.9698,77.75), "Electronic City": (12.8399,77.677), "Jayanagar": (12.925,77.5938), "Majestic": (12.9767,77.5713), "Yeshwanthpur": (13.0285,77.5407), "Hebbal": (13.0358,77.597), "Kempegowda International Airport": (13.1986,77.7066), "Mysuru": (12.2958,76.6394), "Coorg": (12.3375,75.8069), "Chennai": (13.0827,80.2707)}
+SESSION_SECRET = os.environ.get("CAB_SESSION_SECRET", "")
+if not ADMIN_PASSWORD or not SESSION_SECRET:
+    raise SystemExit("Set CAB_ADMIN_PASSWORD and CAB_SESSION_SECRET before starting the server.")
+
+SCHEMA = (ROOT / "schema.sql").read_text()
+con = sqlite3.connect(DB)
+con.executescript(SCHEMA)
+con.close()
+
+
+def connect():
+    db = sqlite3.connect(DB, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def booking_window(row):
+    start=datetime.fromisoformat(row["scheduled_at"])
+    if row["return_at"]:
+        end=datetime.combine(date.fromisoformat(row["return_at"]),dt_time.max)
+    elif row["trip_type"]=="outstation":
+        end=start+timedelta(hours=max(4,float(row["estimated_distance_km"] or 300)/30+1))
+    else:
+        end=start+timedelta(hours=max(1.5,float(row["estimated_distance_km"] or 12)/25+0.5))
+    return start,end
+
+
+def route_distance_km(pickup, dropoff):
+    if pickup not in LOCATION_COORDS or dropoff not in LOCATION_COORDS:
+        raise ValueError("Choose a pickup and destination from the listed locations.")
+    lat1, lon1 = LOCATION_COORDS[pickup]
+    lat2, lon2 = LOCATION_COORDS[dropoff]
+    radians = math.pi / 180
+    dlat, dlon = (lat2-lat1)*radians, (lon2-lon1)*radians
+    a = math.sin(dlat/2)**2 + math.cos(lat1*radians)*math.cos(lat2*radians)*math.sin(dlon/2)**2
+    return max(3, round(6371 * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a)) * 1.28))
+
+
+def signed_session(expiry):
+    payload = str(expiry)
+    sig = hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return payload + "." + sig
+
+
+def valid_session(cookie):
+    try:
+        expiry, sig = cookie.split(".", 1)
+        expected = hmac.new(SESSION_SECRET.encode(), expiry.encode(), hashlib.sha256).hexdigest()
+        return int(expiry) > int(time.time()) and hmac.compare_digest(sig, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Skyrocket Ride Services/1.0"
+
+    def log_message(self, fmt, *args):
+        print("%s - %s" % (self.address_string(), fmt % args))
+
+    def send_json(self, status, data, extra_headers=None):
+        raw = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items(): self.send_header(k, v)
+        self.end_headers(); self.wfile.write(raw)
+
+    def body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > 16000: raise ValueError("Request is too large")
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def require_admin(self):
+        cookie = self.headers.get("Cookie", "")
+        token = next((x.strip().split("=",1)[1] for x in cookie.split(";") if x.strip().startswith("nr_admin=")), "")
+        if not valid_session(token):
+            self.send_json(401, {"error":"Operator sign-in required"}); return False
+        return True
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/health": return self.send_json(200, {"ok":True})
+        if path == "/api/admin/bookings":
+            if not self.require_admin(): return
+            with connect() as db:
+                rows = db.execute("""SELECT b.*, c.full_name customer_name, c.phone_e164 customer_phone,
+                    d.full_name driver_name, d.phone_e164 driver_phone, v.registration_number, v.make_model
+                    FROM bookings b JOIN customers c ON c.customer_id=b.customer_id
+                    LEFT JOIN drivers d ON d.driver_id=b.driver_id LEFT JOIN vehicles v ON v.vehicle_id=b.vehicle_id
+                    ORDER BY b.created_at DESC LIMIT 300""").fetchall()
+            return self.send_json(200, [dict(r) for r in rows])
+        if path == "/api/admin/drivers":
+            if not self.require_admin(): return
+            with connect() as db:
+                rows = db.execute("""SELECT d.*, v.registration_number, v.make_model, v.segment, v.fuel_type
+                    FROM drivers d LEFT JOIN vehicles v ON v.vehicle_id=d.vehicle_id ORDER BY d.created_at DESC""").fetchall()
+            return self.send_json(200, [dict(r) for r in rows])
+        if path == "/api/admin/customers":
+            if not self.require_admin(): return
+            with connect() as db:
+                rows = db.execute("SELECT customer_id,full_name,phone_e164,email,created_at,is_active FROM customers ORDER BY created_at DESC LIMIT 300").fetchall()
+            return self.send_json(200, [dict(r) for r in rows])
+        if path == "/" or path == "/operator" or path == "/privacy" or path == "/track":
+            filename = "operator.html" if path == "/operator" else "privacy.html" if path == "/privacy" else "track.html" if path == "/track" else "index.html"
+            return self.serve_file(ROOT / "static" / filename)
+        if path == "/sw.js": return self.serve_file(ROOT / "static" / "sw.js")
+        if path == "/manifest.webmanifest": return self.serve_file(ROOT / "static" / "manifest.webmanifest")
+        if path.startswith("/static/"):
+            target = (ROOT / "static" / path.removeprefix("/static/")).resolve()
+            if ROOT.joinpath("static").resolve() not in target.parents: return self.send_json(404,{"error":"Not found"})
+            return self.serve_file(target)
+        return self.send_json(404,{"error":"Not found"})
+
+    def serve_file(self, path):
+        if not path.is_file(): return self.send_json(404,{"error":"Not found"})
+        body = path.read_bytes(); typ = "text/html; charset=utf-8" if path.suffix==".html" else "text/css; charset=utf-8" if path.suffix==".css" else "text/javascript; charset=utf-8" if path.suffix==".js" else "application/manifest+json" if path.name=="manifest.webmanifest" else "image/svg+xml" if path.suffix==".svg" else "application/octet-stream"
+        self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Content-Length",str(len(body))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try: data = self.body()
+        except Exception as e: return self.send_json(400,{"error":str(e)})
+        if path == "/api/bookings/track":
+            ref = str(data.get("booking_ref", "")).strip().upper()
+            phone = re.sub(r"[\s()\-]", "", str(data.get("phone", "")))
+            if not ref or not phone:
+                return self.send_json(400, {"error": "Enter your booking reference and phone number."})
+            with connect() as db:
+                row = db.execute("""SELECT b.booking_ref,b.pickup_text,b.dropoff_text,b.trip_type,b.cab_type,b.scheduled_at,b.return_at,
+                    b.estimated_distance_km,b.estimated_fare_inr,b.final_fare_inr,b.status,b.created_at,
+                    d.full_name driver_name,v.registration_number,v.make_model
+                    FROM bookings b JOIN customers c ON c.customer_id=b.customer_id
+                    LEFT JOIN drivers d ON d.driver_id=b.driver_id LEFT JOIN vehicles v ON v.vehicle_id=b.vehicle_id
+                    WHERE b.booking_ref=? AND c.phone_e164=?""", (ref,phone)).fetchone()
+                if not row:
+                    return self.send_json(404, {"error": "We couldn’t find that booking. Check the reference and phone number."})
+                events = db.execute("SELECT event_type,message,created_at FROM booking_events WHERE booking_id=(SELECT booking_id FROM bookings WHERE booking_ref=?) ORDER BY created_at DESC LIMIT 20", (ref,)).fetchall()
+            result=dict(row); result["events"]=[dict(e) for e in events]
+            return self.send_json(200,result)
+        if path == "/api/bookings":
+            required = ["customer_name","phone","pickup","dropoff","trip_type","cab_type","scheduled_at"]
+            if any(not str(data.get(k," ")).strip() for k in required): return self.send_json(400,{"error":"Please complete all required booking details."})
+            if data.get("privacy_consent") is not True: return self.send_json(400,{"error":"Please accept the privacy notice to submit your ride request."})
+            phone = re.sub(r"[\s()\-]", "", str(data["phone"]))
+            if not re.fullmatch(r"\+?[0-9]{10,15}", phone): return self.send_json(400,{"error":"Enter a valid phone number with country code if needed."})
+            if data["trip_type"] not in ("local","airport","outstation") or data["cab_type"] not in FARE_RULES: return self.send_json(400,{"error":"Invalid ride type or cab type."})
+            try:
+                pickup_dt=datetime.fromisoformat(str(data["scheduled_at"]).strip())
+                if pickup_dt.tzinfo:
+                    pickup_dt=pickup_dt.astimezone(LOCAL_TZ).replace(tzinfo=None)
+                now=datetime.now(LOCAL_TZ).replace(tzinfo=None)
+                if pickup_dt < now: return self.send_json(400,{"error":"Choose a pickup time in the future."})
+                return_at=str(data.get("return_at") or "").strip() or None
+                if return_at and data["trip_type"]!="outstation": return self.send_json(400,{"error":"Return dates are available for outstation trips."})
+                if data["trip_type"]=="outstation" and return_at:
+                    return_date=date.fromisoformat(return_at)
+                    if return_date <= pickup_dt.date(): return self.send_json(400,{"error":"Return date must be after the pickup date."})
+                pickup=str(data["pickup"]).strip()[:200]; dropoff=str(data["dropoff"]).strip()[:200]
+                if data["trip_type"]=="airport" and "Kempegowda International Airport" not in (pickup,dropoff):
+                    return self.send_json(400,{"error":"Airport trips must start or end at Kempegowda International Airport."})
+                if data["trip_type"]=="outstation" and pickup==dropoff:
+                    return self.send_json(400,{"error":"Choose different pickup and destination locations."})
+                distance=route_distance_km(pickup,dropoff)
+                rules=FARE_RULES[data["cab_type"]]
+                if data["trip_type"]=="outstation":
+                    billed=max(300, distance*(2 if return_at else 1))
+                    fare=round(billed*rules["outstation_per_km"]+400+(250 if data["cab_type"]=="suv" else 120))
+                else:
+                    fare=round(rules["base"]+max(0,distance-4)*rules["city_per_km"]+(120 if data["trip_type"]=="airport" else 0))
+                customer_name=str(data["customer_name"]).strip()[:100]
+                if not customer_name or not pickup or not dropoff: return self.send_json(400,{"error":"Please enter valid passenger and route details."})
+                with connect() as db:
+                    db.execute("INSERT INTO customers(full_name,phone_e164,email) VALUES(?,?,?) ON CONFLICT(phone_e164) DO UPDATE SET full_name=excluded.full_name,email=COALESCE(excluded.email,customers.email),is_active=1", (customer_name,phone,str(data.get("email","")).strip()[:160] or None))
+                    customer_id=db.execute("SELECT customer_id FROM customers WHERE phone_e164=?",(phone,)).fetchone()[0]
+                    ref="SR-"+secrets.token_hex(8).upper()
+                    cur=db.execute("""INSERT INTO bookings(booking_ref,customer_id,pickup_text,dropoff_text,trip_type,cab_type,scheduled_at,return_at,estimated_distance_km,estimated_fare_inr,customer_note,privacy_consent_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))""", (ref,customer_id,pickup,dropoff,data["trip_type"],data["cab_type"],pickup_dt.isoformat(timespec="minutes"),return_at,distance,fare,str(data.get("note","")).strip()[:500] or None))
+                    db.execute("INSERT INTO booking_events(booking_id,event_type,message) VALUES(?,?,?)",(cur.lastrowid,"requested","Ride request received. The operator will review and confirm it."))
+                return self.send_json(201,{"booking_ref":ref,"booking_id":cur.lastrowid,"status":"requested","estimated_fare_inr":fare})
+            except (sqlite3.Error,ValueError,OverflowError): return self.send_json(400,{"error":"Could not save booking. Check the details and try again."})
+        if path == "/api/admin/login":
+            if not hmac.compare_digest(str(data.get("password","")),ADMIN_PASSWORD): return self.send_json(401,{"error":"Password did not match."})
+            token=signed_session(int(time.time())+8*60*60)
+            return self.send_json(200,{"ok":True},{"Set-Cookie":f"nr_admin={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800" + ("; Secure" if COOKIE_SECURE else "")})
+        if path == "/api/admin/logout":
+            return self.send_json(200,{"ok":True},{"Set-Cookie":"nr_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
+        if path == "/api/admin/drivers":
+            if not self.require_admin(): return
+            try:
+                full_name=str(data.get("full_name","")).strip()[:100]
+                phone=re.sub(r"[\s()\-]", "", str(data.get("phone","")))
+                license_number=str(data.get("license_number","")).strip()[:40]
+                registration=str(data.get("registration_number","")).strip().upper()[:20]
+                make_model=str(data.get("make_model","")).strip()[:100]
+                if not full_name or not license_number or not re.fullmatch(r"\+?[0-9]{10,15}",phone):
+                    return self.send_json(400,{"error":"Enter a driver name, valid phone number and licence number."})
+                if bool(registration)!=bool(make_model):
+                    return self.send_json(400,{"error":"Enter both vehicle registration and make/model, or leave both blank."})
+                if data.get("employment_type","staff") not in ("staff","contract","owner_driver"):
+                    return self.send_json(400,{"error":"Choose a valid employment type."})
+                with connect() as db:
+                    if registration and make_model:
+                        if data.get("segment","sedan") not in ("sedan","suv","ev","auto","other") or data.get("fuel_type","cng") not in ("petrol","diesel","cng","electric","hybrid","other"):
+                            return self.send_json(400,{"error":"Choose a valid vehicle segment and fuel type."})
+                        db.execute("INSERT INTO vehicles(registration_number,make_model,segment,fuel_type,seats) VALUES(?,?,?,?,?) ON CONFLICT(registration_number) DO NOTHING",(registration,make_model,data.get("segment","sedan"),data.get("fuel_type","cng"),int(data.get("seats",4))))
+                        vehicle_id=db.execute("SELECT vehicle_id FROM vehicles WHERE registration_number=?",(registration,)).fetchone()[0]
+                        assigned=db.execute("SELECT 1 FROM drivers WHERE vehicle_id=? AND is_active=1 LIMIT 1",(vehicle_id,)).fetchone()
+                        if assigned:return self.send_json(409,{"error":"That vehicle is already assigned to another active driver."})
+                    else: vehicle_id=None
+                    cur=db.execute("INSERT INTO drivers(full_name,phone_e164,license_number,license_expiry,vehicle_id,employment_type,status) VALUES(?,?,?,?,?,?,?)",(full_name,phone,license_number,data.get("license_expiry") or None,vehicle_id,data.get("employment_type","staff"),"available"))
+                return self.send_json(201,{"driver_id":cur.lastrowid})
+            except (sqlite3.Error,ValueError,KeyError): return self.send_json(400,{"error":"Could not add driver. Check required fields and unique phone/licence/registration."})
+        return self.send_json(404,{"error":"Not found"})
+
+    def do_PATCH(self):
+        path=urlparse(self.path).path
+        if not self.require_admin(): return
+        try: data=self.body()
+        except Exception as e: return self.send_json(400,{"error":str(e)})
+        m=re.fullmatch(r"/api/admin/bookings/(\d+)",path)
+        if m:
+            bid=int(m.group(1))
+            status=data.get("status"); driver=data.get("driver_id")
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                booking=db.execute("SELECT booking_id,status,driver_id,scheduled_at,return_at,estimated_distance_km,trip_type FROM bookings WHERE booking_id=?",(bid,)).fetchone()
+                if not booking:return self.send_json(404,{"error":"Booking not found"})
+                if "final_fare_inr" in data and status is None and "driver_id" not in data:
+                    fare=data["final_fare_inr"]
+                    if isinstance(fare,bool) or not isinstance(fare,int) or fare<0 or fare>1000000:
+                        return self.send_json(400,{"error":"Final fare must be a whole amount between ₹0 and ₹10,00,000."})
+                    db.execute("UPDATE bookings SET final_fare_inr=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE booking_id=?",(fare,bid))
+                    db.execute("INSERT INTO booking_events(booking_id,event_type,message) VALUES(?,?,?)",(bid,"final_fare_updated",f"Final fare updated to ₹{fare}."))
+                    return self.send_json(200,{"ok":True,"final_fare_inr":fare})
+                if booking["status"] in ("completed","cancelled"):
+                    return self.send_json(409,{"error":"This ride is closed and can’t be changed."})
+                if "driver_id" in data:
+                    if booking["status"]=="in_progress":return self.send_json(409,{"error":"A ride in progress can’t be reassigned."})
+                    try: driver_id=int(driver)
+                    except (TypeError,ValueError): return self.send_json(400,{"error":"Choose an available driver."})
+                    d=db.execute("SELECT driver_id,vehicle_id,status,full_name FROM drivers WHERE driver_id=? AND is_active=1",(driver_id,)).fetchone()
+                    if not d:return self.send_json(400,{"error":"Driver not found or inactive."})
+                    if not d["vehicle_id"]:return self.send_json(400,{"error":"Assign a vehicle to this driver first."})
+                    if d["status"]!="available":return self.send_json(409,{"error":"This driver is not marked available."})
+                    start,end=booking_window(booking)
+                    existing=db.execute("SELECT scheduled_at,return_at,estimated_distance_km,trip_type FROM bookings WHERE driver_id=? AND booking_id<>? AND status IN ('driver_assigned','in_progress')",(d["driver_id"],bid)).fetchall()
+                    for other in existing:
+                        other_start,other_end=booking_window(other)
+                        if start<other_end and other_start<end:
+                            return self.send_json(409,{"error":"This driver already has a ride during that time."})
+                    previous_driver=booking["driver_id"]
+                    db.execute("UPDATE bookings SET driver_id=?,vehicle_id=?,status='driver_assigned',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE booking_id=?",(d["driver_id"],d["vehicle_id"],bid))
+                    db.execute("INSERT INTO booking_events(booking_id,event_type,message) VALUES(?,?,?)",(bid,"driver_assigned",f"Driver {d['full_name']} was assigned."))
+                    if previous_driver and previous_driver!=d["driver_id"]:
+                        active=db.execute("SELECT COUNT(*) FROM bookings WHERE driver_id=? AND booking_id<>? AND status IN ('driver_assigned','in_progress')",(previous_driver,bid)).fetchone()[0]
+                        if not active:db.execute("UPDATE drivers SET status='available' WHERE driver_id=? AND is_active=1",(previous_driver,))
+                    status="driver_assigned"
+                else:
+                    transitions={"requested":{"confirmed","cancelled"},"confirmed":{"cancelled"},"driver_assigned":{"in_progress","cancelled"},"in_progress":{"completed"},"completed":set(),"cancelled":set()}
+                    if status not in transitions.get(booking["status"],set()):
+                        return self.send_json(409,{"error":f"A ride cannot move from {booking['status']} to {status}."})
+                    if status in ("driver_assigned","in_progress") and not booking["driver_id"]:
+                        return self.send_json(400,{"error":"Assign a driver before starting this ride."})
+                    db.execute("UPDATE bookings SET status=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE booking_id=?",(status,bid))
+                    message={"requested":"Ride request received.","confirmed":"Ride confirmed by the operator.","driver_assigned":"Driver assigned.","in_progress":"Your ride has started.","completed":"Ride completed.","cancelled":"Ride cancelled."}[status]
+                    db.execute("INSERT INTO booking_events(booking_id,event_type,message) VALUES(?,?,?)",(bid,status,message))
+                current_driver=driver if "driver_id" in data else booking["driver_id"]
+                if current_driver:
+                    if status=="in_progress":db.execute("UPDATE drivers SET status='on_trip' WHERE driver_id=?",(current_driver,))
+                    elif status in ("completed","cancelled"):
+                        active=db.execute("SELECT COUNT(*) FROM bookings WHERE driver_id=? AND booking_id<>? AND status IN ('driver_assigned','in_progress')",(current_driver,bid)).fetchone()[0]
+                        if not active:db.execute("UPDATE drivers SET status='available' WHERE driver_id=? AND is_active=1",(current_driver,))
+            return self.send_json(200,{"ok":True,"status":status})
+        m=re.fullmatch(r"/api/admin/drivers/(\d+)",path)
+        if m:
+            status=data.get("status")
+            if status not in ("offline","available","on_trip","inactive"):return self.send_json(400,{"error":"Invalid driver status"})
+            with connect() as db:
+                active=db.execute("SELECT COUNT(*) FROM bookings WHERE driver_id=? AND status IN ('driver_assigned','in_progress')",(int(m.group(1)),)).fetchone()[0]
+                if active and status in ("offline","inactive"):
+                    return self.send_json(409,{"error":"This driver has an active assigned ride and can’t be taken offline."})
+                if status=="on_trip" and not db.execute("SELECT 1 FROM bookings WHERE driver_id=? AND status='in_progress' LIMIT 1",(int(m.group(1)),)).fetchone():
+                    return self.send_json(409,{"error":"Mark a booking as in progress to set a driver on trip."})
+                cur=db.execute("UPDATE drivers SET status=?,is_active=? WHERE driver_id=?",(status,0 if status=="inactive" else 1,int(m.group(1))))
+            return self.send_json(200,{"ok":True}) if cur.rowcount else self.send_json(404,{"error":"Driver not found"})
+        return self.send_json(404,{"error":"Not found"})
+
+if __name__ == "__main__":
+    print(f"Skyrocket Ride Services running at http://127.0.0.1:{PORT}")
+    ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
