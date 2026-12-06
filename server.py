@@ -308,5 +308,5 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404,{"error":"Not found"})
 
 if __name__ == "__main__":
-    print(f"Skyrocket Ride Services running at http://127.0.0.1:{PORT}")
+    print(f"Skyrocket Ride Services listening on {HOST}:{PORT}")
     ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
