@@ -130,20 +130,44 @@ function renderBookings(root) {
 
 function renderDrivers(root) {
   root.innerHTML = `<div class="dashboard-toolbar"><button class="outline-button" id="addDriver">＋ Add driver</button></div>${cache.drivers.length ? `
-    <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Driver</th><th>Contact</th><th>Licence</th><th>Vehicle</th><th>Status</th><th>Availability</th></tr></thead><tbody>
+    <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Driver</th><th>Contact</th><th>Licence</th><th>Vehicle</th><th>Status</th><th>Availability</th><th>Driver sign-in</th></tr></thead><tbody>
       ${cache.drivers.map(driver => `<tr><td><b>${esc(driver.full_name)}</b><br><small>${esc(driver.employment_type)}</small></td>
       <td>${esc(driver.phone_e164)}</td><td>${esc(driver.license_number)}<br><small>Expires ${esc(driver.license_expiry || "not recorded")}</small></td>
       <td>${esc(driver.registration_number || "—")}<br><small>${esc(driver.make_model || "vehicle not added")}</small></td>
       <td><span class="status-pill">${esc(driver.status.replaceAll("_", " "))}</span></td><td>${driver.status === "on_trip" ? "Managed by ride status" : `<select class="row-select driver-status" data-id="${driver.driver_id}">
-        ${["available", "offline", "inactive"].map(status => `<option ${status === driver.status ? "selected" : ""} value="${status}">${status}</option>`).join("")}</select>`}</td></tr>`).join("")}
+        ${["available", "offline", "inactive"].map(status => `<option ${status === driver.status ? "selected" : ""} value="${status}">${status}</option>`).join("")}</select>`}</td><td><button class="row-button driver-code" data-id="${driver.driver_id}" ${driver.is_active ? "" : "disabled"}>${driver.access_configured ? "Reset code" : "Create code"}</button></td></tr>`).join("")}
     </tbody></table></div>` : '<div class="empty-state"><strong>No drivers added</strong>Add a driver and optional vehicle to begin assigning bookings.</div>'}`;
-  $("addDriver").onclick = () => { $("driverModal").hidden = false; };
+  $("addDriver").onclick = openDriverModal;
+  root.querySelectorAll(".driver-code").forEach(button => button.onclick = async () => {
+    try {
+      const result = await api(`/api/admin/drivers/${button.dataset.id}/access-code`, { method: "POST", body: "{}" });
+      showDriverCode(result.access_code, "Driver sign-in code");
+    } catch (error) { $("dashError").textContent = error.message; }
+  });
   root.querySelectorAll(".driver-status").forEach(select => select.onchange = async () => {
     try {
       await api(`/api/admin/drivers/${select.dataset.id}`, { method: "PATCH", body: JSON.stringify({ status: select.value }) });
       await loadAll();
     } catch (error) { $("dashError").textContent = error.message; }
   });
+}
+
+function openDriverModal() {
+  $("driverModalTitle").textContent = "New driver";
+  $("driverForm").hidden = false;
+  $("driverCodePanel").hidden = true;
+  $("driverAccessCode").textContent = "";
+  $("driverError").textContent = "";
+  $("driverModal").hidden = false;
+}
+
+function showDriverCode(code, title) {
+  $("driverModalTitle").textContent = title;
+  $("driverForm").hidden = true;
+  $("driverAccessCode").textContent = code;
+  $("copyCodeMessage").textContent = "";
+  $("driverCodePanel").hidden = false;
+  $("driverModal").hidden = false;
 }
 
 function renderCustomers(root) {
@@ -174,14 +198,20 @@ $("loginForm").onsubmit = async event => {
   } catch (error) { $("loginError").textContent = error.message; }
 };
 $("logout").onclick = async () => { await api("/api/admin/logout", { method: "POST", body: "{}" }); showDesk(false); };
-$("closeModal").onclick = () => { $("driverModal").hidden = true; };
-$("driverModal").onclick = event => { if (event.target === $("driverModal")) $("driverModal").hidden = true; };
+$("closeModal").onclick = () => { $("driverModal").hidden = true; $("driverAccessCode").textContent = ""; };
+$("driverModal").onclick = event => { if (event.target === $("driverModal")) { $("driverModal").hidden = true; $("driverAccessCode").textContent = ""; } };
 $("driverForm").onsubmit = async event => {
   event.preventDefault(); $("driverError").textContent = "";
   const form = event.currentTarget;
   try {
-    await api("/api/admin/drivers", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))) });
-    form.reset(); $("driverModal").hidden = true; await loadAll();
+    const result = await api("/api/admin/drivers", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))) });
+    form.reset(); await loadAll(); showDriverCode(result.access_code, "Driver sign-in code");
   } catch (error) { $("driverError").textContent = error.message; }
+};
+$("copyDriverCode").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("driverAccessCode").textContent);
+    $("copyCodeMessage").textContent = "Copied. Share it with the driver out of band.";
+  } catch { $("copyCodeMessage").textContent = "Select and copy the code above."; }
 };
 api("/api/admin/bookings").then(() => { showDesk(true); loadAll(); }).catch(() => showDesk(false));

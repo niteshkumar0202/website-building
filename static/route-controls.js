@@ -7,6 +7,10 @@
   let routeQuote = null;
   let quoteKey = "";
 
+  function routeActionLabel() {
+    return config.traffic_routing_enabled ? "Get live traffic route & fare" : "Get approximate route & fare";
+  }
+
   const pointFor = id => coords[$(id).value.trim()] || null;
   const currentKey = () => JSON.stringify([pointFor("pickup"), pointFor("dropoff")]);
   const pointObject = point => point ? { lat: Number(point[0]), lon: Number(point[1]) } : null;
@@ -136,7 +140,7 @@
     }
     const button = $("requestRoute");
     button.disabled = true;
-    button.textContent = "Getting traffic-aware route…";
+    button.textContent = config.traffic_routing_enabled ? "Getting traffic-aware route…" : "Calculating approximate fare…";
     $("mapHelp").textContent = config.traffic_routing_enabled
       ? "Sending the selected points and pickup time to Google Maps Routes for a traffic-aware ETA."
       : "Road routing is not configured yet. The map will show hex zones and an approximate distance.";
@@ -184,7 +188,7 @@
       $("mapHelp").textContent = error.message;
     } finally {
       button.disabled = false;
-      button.textContent = "Get live traffic route & fare";
+      button.textContent = routeActionLabel();
     }
   }
 
@@ -207,7 +211,7 @@
       $("pickup").dispatchEvent(new Event("input", { bubbles: true }));
       updateFare();
       updateMap();
-      $("mapHelp").textContent = "Pickup set from this device. Tap “Get live traffic route & fare” for the road path and ETA.";
+      $("mapHelp").textContent = "Pickup set from this device. Tap “" + routeActionLabel() + "” to update the estimate.";
       button.disabled = false;
       button.textContent = "Use my location for pickup";
     }, error => {
@@ -243,7 +247,7 @@
     $("dropoff").dispatchEvent(new Event("input", { bubbles: true }));
     updateFare();
     updateMap();
-    $("mapHelp").textContent = "Drop-off pinned. Tap “Get live traffic route & fare” to calculate route and arrival time.";
+    $("mapHelp").textContent = "Drop-off pinned. Tap “" + routeActionLabel() + "” to update the estimate.";
   };
 
   $("requestRoute").addEventListener("click", requestRoute);
@@ -284,6 +288,7 @@
 
   fetch("/api/map-config").then(response => response.json()).then(data => {
     config = data;
+    $("requestRoute").textContent = routeActionLabel();
     if (!data.traffic_routing_enabled) {
       $("mapHelp").textContent = "Device location and hex zones are ready. Live traffic ETA needs Google Maps keys; the current fare is approximate.";
     } else {

@@ -38,6 +38,13 @@ for column, declaration in {
 }.items():
     if column not in booking_columns:
         con.execute(f"ALTER TABLE bookings ADD COLUMN {column} {declaration}")
+driver_columns = {row[1] for row in con.execute("PRAGMA table_info(drivers)")}
+for column, declaration in {
+    "access_code_hash": "TEXT",
+    "access_code_salt": "TEXT",
+}.items():
+    if column not in driver_columns:
+        con.execute(f"ALTER TABLE drivers ADD COLUMN {column} {declaration}")
 con.close()
 
 ZONE_ORIGIN = (12.9716, 77.5946)
@@ -235,6 +242,55 @@ def valid_session(cookie):
         return False
 
 
+DRIVER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+DRIVER_LOGIN_ATTEMPTS = {}
+DRIVER_DUMMY_SALT = hashlib.sha256((SESSION_SECRET + "driver-login").encode()).digest()[:16]
+
+
+def normalize_driver_code(value):
+    return re.sub(r"[\s-]", "", str(value or "")).upper()
+
+
+def hash_driver_code(code, salt):
+    return hashlib.scrypt(code.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+
+
+def new_driver_code():
+    code = "".join(secrets.choice(DRIVER_CODE_ALPHABET) for _ in range(12))
+    salt = secrets.token_bytes(16)
+    return code, salt.hex(), hash_driver_code(code, salt).hex()
+
+
+def signed_driver_session(driver_id, expiry):
+    payload = f"{driver_id}.{expiry}"
+    signature = hmac.new(SESSION_SECRET.encode(), ("driver:" + payload).encode(), hashlib.sha256).hexdigest()
+    return payload + "." + signature
+
+
+def valid_driver_session(cookie):
+    try:
+        driver_id, expiry, signature = cookie.split(".", 2)
+        payload = f"{driver_id}.{expiry}"
+        expected = hmac.new(SESSION_SECRET.encode(), ("driver:" + payload).encode(), hashlib.sha256).hexdigest()
+        if not driver_id.isdigit() or int(expiry) <= int(time.time()) or not hmac.compare_digest(signature, expected):
+            return None
+        return int(driver_id)
+    except (ValueError, TypeError):
+        return None
+
+
+def allow_driver_login(phone):
+    now = time.time()
+    first, attempts = DRIVER_LOGIN_ATTEMPTS.get(phone, (now, 0))
+    if now - first >= 15 * 60:
+        first, attempts = now, 0
+    if attempts >= 5:
+        DRIVER_LOGIN_ATTEMPTS[phone] = (first, attempts)
+        return False
+    DRIVER_LOGIN_ATTEMPTS[phone] = (first, attempts + 1)
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Skyrocket Ride Services/1.0"
 
@@ -264,6 +320,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(401, {"error":"Operator sign-in required"}); return False
         return True
 
+    def driver_id(self):
+        cookie = self.headers.get("Cookie", "")
+        token = next((x.strip().split("=", 1)[1] for x in cookie.split(";") if x.strip().startswith("nr_driver=")), "")
+        return valid_driver_session(token)
+
+    def require_driver(self):
+        driver_id = self.driver_id()
+        if not driver_id:
+            self.send_json(401, {"error": "Driver sign-in required"})
+            return None
+        with connect() as db:
+            active = db.execute("SELECT 1 FROM drivers WHERE driver_id=? AND is_active=1", (driver_id,)).fetchone()
+        if not active:
+            self.send_json(401, {"error": "Driver sign-in required"})
+            return None
+        return driver_id
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/api/health": return self.send_json(200, {"ok":True})
@@ -273,6 +346,20 @@ class Handler(BaseHTTPRequestHandler):
                 "traffic_routing_enabled": bool(GOOGLE_ROUTES_API_KEY and GOOGLE_MAPS_JS_KEY),
                 "route_provider": "Google Maps Routes API"
             })
+        if path == "/api/driver/assignments":
+            driver_id = self.require_driver()
+            if not driver_id: return
+            with connect() as db:
+                rows = db.execute("""SELECT b.booking_id,b.booking_ref,b.pickup_text,b.dropoff_text,
+                    b.pickup_lat,b.pickup_lon,b.dropoff_lat,b.dropoff_lon,b.trip_type,b.cab_type,
+                    b.scheduled_at,b.return_at,b.customer_note,b.status,
+                    c.full_name customer_name,c.phone_e164 customer_phone,
+                    v.registration_number,v.make_model
+                    FROM bookings b JOIN customers c ON c.customer_id=b.customer_id
+                    LEFT JOIN vehicles v ON v.vehicle_id=b.vehicle_id
+                    WHERE b.driver_id=? AND b.status IN ('driver_assigned','in_progress')
+                    ORDER BY b.scheduled_at ASC LIMIT 100""", (driver_id,)).fetchall()
+            return self.send_json(200, [dict(row) for row in rows])
         if path == "/api/admin/bookings":
             if not self.require_admin(): return
             with connect() as db:
@@ -285,7 +372,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/drivers":
             if not self.require_admin(): return
             with connect() as db:
-                rows = db.execute("""SELECT d.*, v.registration_number, v.make_model, v.segment, v.fuel_type
+                rows = db.execute("""SELECT d.driver_id,d.full_name,d.phone_e164,d.license_number,d.license_expiry,
+                    d.vehicle_id,d.employment_type,d.status,d.created_at,d.is_active,
+                    CASE WHEN d.access_code_hash IS NULL THEN 0 ELSE 1 END AS access_configured,
+                    v.registration_number, v.make_model, v.segment, v.fuel_type
                     FROM drivers d LEFT JOIN vehicles v ON v.vehicle_id=d.vehicle_id ORDER BY d.created_at DESC""").fetchall()
             return self.send_json(200, [dict(r) for r in rows])
         if path == "/api/admin/customers":
@@ -293,11 +383,12 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as db:
                 rows = db.execute("SELECT customer_id,full_name,phone_e164,email,created_at,is_active FROM customers ORDER BY created_at DESC LIMIT 300").fetchall()
             return self.send_json(200, [dict(r) for r in rows])
-        if path == "/" or path == "/operator" or path == "/privacy" or path == "/track":
-            filename = "operator.html" if path == "/operator" else "privacy.html" if path == "/privacy" else "track.html" if path == "/track" else "index.html"
+        if path == "/" or path == "/operator" or path == "/privacy" or path == "/track" or path == "/driver":
+            filename = "operator.html" if path == "/operator" else "privacy.html" if path == "/privacy" else "track.html" if path == "/track" else "driver.html" if path == "/driver" else "index.html"
             return self.serve_file(ROOT / "static" / filename)
         if path == "/sw.js": return self.serve_file(ROOT / "static" / "sw.js")
         if path == "/manifest.webmanifest": return self.serve_file(ROOT / "static" / "manifest.webmanifest")
+        if path == "/driver.webmanifest": return self.serve_file(ROOT / "static" / "driver.webmanifest")
         if path.startswith("/static/"):
             target = (ROOT / "static" / path.removeprefix("/static/")).resolve()
             if ROOT.joinpath("static").resolve() not in target.parents: return self.send_json(404,{"error":"Not found"})
@@ -306,13 +397,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_file(self, path):
         if not path.is_file(): return self.send_json(404,{"error":"Not found"})
-        body = path.read_bytes(); typ = "text/html; charset=utf-8" if path.suffix==".html" else "text/css; charset=utf-8" if path.suffix==".css" else "text/javascript; charset=utf-8" if path.suffix==".js" else "application/manifest+json" if path.name=="manifest.webmanifest" else "image/svg+xml" if path.suffix==".svg" else "application/octet-stream"
+        body = path.read_bytes(); typ = "text/html; charset=utf-8" if path.suffix==".html" else "text/css; charset=utf-8" if path.suffix==".css" else "text/javascript; charset=utf-8" if path.suffix==".js" else "application/manifest+json" if path.name.endswith(".webmanifest") else "image/svg+xml" if path.suffix==".svg" else "application/octet-stream"
         self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Content-Length",str(len(body))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; script-src 'self' https://cdn.jsdelivr.net https://maps.googleapis.com https://maps.gstatic.com; img-src 'self' data: https://cdn.jsdelivr.net https://tile.openstreetmap.org https://*.googleapis.com https://*.gstatic.com; connect-src 'self' https://maps.googleapis.com https://routes.googleapis.com https://*.googleapis.com https://*.gstatic.com; font-src 'self' data: https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
 
     def do_POST(self):
         path = urlparse(self.path).path
         try: data = self.body()
         except Exception as e: return self.send_json(400,{"error":str(e)})
+        if path == "/api/driver/login":
+            phone = re.sub(r"[\s()\-]", "", str(data.get("phone", "")))
+            code = normalize_driver_code(data.get("access_code"))
+            rate_key = phone[:32] or "missing-phone"
+            if not allow_driver_login(rate_key):
+                return self.send_json(429, {"error": "Too many sign-in attempts. Wait 15 minutes and try again."})
+            if not re.fullmatch(r"\+?[0-9]{10,15}", phone) or not re.fullmatch(r"[2-9A-HJ-NP-Z]{12}", code):
+                hash_driver_code(code[:64], DRIVER_DUMMY_SALT)
+                return self.send_json(401, {"error": "Phone number or access code is incorrect."})
+            with connect() as db:
+                driver = db.execute("SELECT driver_id,access_code_hash,access_code_salt FROM drivers WHERE phone_e164=? AND is_active=1", (phone,)).fetchone()
+            if not driver or not driver["access_code_hash"] or not driver["access_code_salt"]:
+                hash_driver_code(code, DRIVER_DUMMY_SALT)
+                return self.send_json(401, {"error": "Phone number or access code is incorrect."})
+            try:
+                salt = bytes.fromhex(driver["access_code_salt"])
+                expected = bytes.fromhex(driver["access_code_hash"])
+            except ValueError:
+                return self.send_json(401, {"error": "Phone number or access code is incorrect."})
+            if not hmac.compare_digest(hash_driver_code(code, salt), expected):
+                return self.send_json(401, {"error": "Phone number or access code is incorrect."})
+            DRIVER_LOGIN_ATTEMPTS.pop(rate_key, None)
+            token = signed_driver_session(driver["driver_id"], int(time.time()) + 12 * 60 * 60)
+            cookie = f"nr_driver={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200" + ("; Secure" if COOKIE_SECURE else "")
+            return self.send_json(200, {"ok": True}, {"Set-Cookie": cookie})
+        if path == "/api/driver/logout":
+            return self.send_json(200, {"ok": True}, {"Set-Cookie": "nr_driver=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" + ("; Secure" if COOKIE_SECURE else "")})
         if path == "/api/route":
             try:
                 start = normalize_point(data.get("pickup_coordinates"))
@@ -420,13 +538,48 @@ class Handler(BaseHTTPRequestHandler):
                         assigned=db.execute("SELECT 1 FROM drivers WHERE vehicle_id=? AND is_active=1 LIMIT 1",(vehicle_id,)).fetchone()
                         if assigned:return self.send_json(409,{"error":"That vehicle is already assigned to another active driver."})
                     else: vehicle_id=None
-                    cur=db.execute("INSERT INTO drivers(full_name,phone_e164,license_number,license_expiry,vehicle_id,employment_type,status) VALUES(?,?,?,?,?,?,?)",(full_name,phone,license_number,data.get("license_expiry") or None,vehicle_id,data.get("employment_type","staff"),"available"))
-                return self.send_json(201,{"driver_id":cur.lastrowid})
+                    code, salt, code_hash = new_driver_code()
+                    cur=db.execute("INSERT INTO drivers(full_name,phone_e164,license_number,license_expiry,vehicle_id,employment_type,status,access_code_hash,access_code_salt) VALUES(?,?,?,?,?,?,?,?,?)",(full_name,phone,license_number,data.get("license_expiry") or None,vehicle_id,data.get("employment_type","staff"),"available",code_hash,salt))
+                return self.send_json(201,{"driver_id":cur.lastrowid,"access_code":code})
             except (sqlite3.Error,ValueError,KeyError): return self.send_json(400,{"error":"Could not add driver. Check required fields and unique phone/licence/registration."})
+        m = re.fullmatch(r"/api/admin/drivers/(\d+)/access-code", path)
+        if m:
+            if not self.require_admin(): return
+            code, salt, code_hash = new_driver_code()
+            with connect() as db:
+                cur = db.execute("UPDATE drivers SET access_code_hash=?,access_code_salt=? WHERE driver_id=? AND is_active=1", (code_hash,salt,int(m.group(1))))
+            if not cur.rowcount: return self.send_json(404,{"error":"Active driver not found."})
+            return self.send_json(200,{"ok":True,"access_code":code})
         return self.send_json(404,{"error":"Not found"})
 
     def do_PATCH(self):
         path=urlparse(self.path).path
+        driver_match = re.fullmatch(r"/api/driver/bookings/(\d+)", path)
+        if driver_match:
+            driver_id = self.require_driver()
+            if not driver_id: return
+            try: data = self.body()
+            except Exception as e: return self.send_json(400,{"error":str(e)})
+            if set(data) != {"status"} or data.get("status") not in ("in_progress", "completed"):
+                return self.send_json(400,{"error":"Choose a valid ride status."})
+            bid = int(driver_match.group(1))
+            status = data["status"]
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                booking = db.execute("SELECT status FROM bookings WHERE booking_id=? AND driver_id=?",(bid,driver_id)).fetchone()
+                if not booking: return self.send_json(404,{"error":"Assigned ride not found."})
+                expected = "driver_assigned" if status == "in_progress" else "in_progress"
+                if booking["status"] != expected:
+                    return self.send_json(409,{"error":f"This ride must be {expected.replace('_',' ')} before it can be updated."})
+                db.execute("UPDATE bookings SET status=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE booking_id=?",(status,bid))
+                message = "Your ride has started." if status == "in_progress" else "Ride completed by driver."
+                db.execute("INSERT INTO booking_events(booking_id,event_type,message) VALUES(?,?,?)",(bid,status,message))
+                if status == "in_progress":
+                    db.execute("UPDATE drivers SET status='on_trip' WHERE driver_id=?",(driver_id,))
+                else:
+                    active = db.execute("SELECT COUNT(*) FROM bookings WHERE driver_id=? AND booking_id<>? AND status IN ('driver_assigned','in_progress')",(driver_id,bid)).fetchone()[0]
+                    if not active: db.execute("UPDATE drivers SET status='available' WHERE driver_id=? AND is_active=1",(driver_id,))
+            return self.send_json(200,{"ok":True,"status":status})
         if not self.require_admin(): return
         try: data=self.body()
         except Exception as e: return self.send_json(400,{"error":str(e)})

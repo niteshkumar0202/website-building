@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0e6b4d">
+  <meta name="description" content="Skyrocket Ride Services driver ride desk">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/driver.webmanifest">
+  <link rel="stylesheet" href="/static/style.css">
+  <title>Driver ride desk | Skyrocket Ride Services</title>
+</head>
+<body class="driver-page">
+  <header class="nav">
+    <a class="brand" href="/"><span class="brand-mark">S</span>Skyrocket Ride Services <span class="portal-tag">DRIVER DESK</span></a>
+    <div class="operator-nav"><a href="/">Booking site</a><button id="logout" hidden>Sign out</button></div>
+  </header>
+  <main class="driver-main">
+    <section id="loginPanel" class="login-card driver-login">
+      <div class="kicker">STAFF DRIVER SIGN IN</div>
+      <h1>Your ride desk.</h1>
+      <p>Use the phone number and one-time access code given to you by your operator.</p>
+      <form id="loginForm">
+        <label class="form-field"><span>Driver phone</span><input id="phone" type="tel" inputmode="tel" autocomplete="username" required maxlength="20" placeholder="10 digit phone number"></label>
+        <label class="form-field"><span>Access code</span><input id="accessCode" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required minlength="12" maxlength="14" placeholder="12 character code"></label>
+        <button class="submit-button">Open my rides <span>→</span></button>
+        <div id="loginError" class="inline-error" role="alert"></div>
+      </form>
+      <small class="driver-help">Lost your code? Contact your operator at <a href="tel:9430357004">9430357004</a>.</small>
+    </section>
+    <section id="rideDesk" hidden>
+      <div class="dash-title driver-title">
+        <div><div class="kicker">YOUR ASSIGNED TRIPS</div><h1>Ride desk</h1><p>Open a ride in Maps for navigation. Trip updates appear for the customer.</p></div>
+        <button class="outline-button" id="refresh">↻ Refresh</button>
+      </div>
+      <div id="driverError" class="dash-error" role="alert"></div>
+      <div id="rideList" class="driver-ride-list" aria-live="polite"></div>
+    </section>
+  </main>
+  <script src="/static/driver.js" defer></script>
+</body>
+</html>
