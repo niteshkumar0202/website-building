@@ -10,6 +10,8 @@ const vehicles = {
 };
 
 function approxDistance(from, to) {
+  const trafficRoute = window.SKYROCKET_ROUTE_DISTANCE;
+  if (trafficRoute && trafficRoute.from === from && trafficRoute.to === to) return trafficRoute.km;
   if (!coords[from] || !coords[to]) return 12;
   const radians = value => value * Math.PI / 180;
   const [lat1, lon1] = coords[from];
@@ -23,12 +25,14 @@ function approxDistance(from, to) {
 function estimate() {
   const pickup = $("pickup").value.trim();
   let dropoff = $("dropoff").value.trim();
-  if (trip === "airport" && !pickup.toLowerCase().includes("airport") && !dropoff.toLowerCase().includes("airport")) {
+  if (trip === "airport" && !window.SKYROCKET_CUSTOM_DROPOFF && !pickup.toLowerCase().includes("airport") && !dropoff.toLowerCase().includes("airport")) {
     dropoff = airportName;
     $("dropoff").value = dropoff;
   }
 
   const km = approxDistance(pickup, dropoff);
+  const routeDistance = window.SKYROCKET_ROUTE_DISTANCE;
+  const liveRoute = routeDistance && routeDistance.from === pickup && routeDistance.to === dropoff;
   const vehicle = vehicles[car];
   let fare;
   let note;
@@ -50,6 +54,10 @@ function estimate() {
   }
 
   $("price").textContent = `₹${Math.round(fare).toLocaleString("en-IN")}`;
+  if (liveRoute) {
+    note += " · traffic-aware route";
+    if (trip !== "outstation") $("distanceText").textContent = Number(km).toFixed(1) + " km · road route";
+  }
   $("priceNote").textContent = note;
   $("fromText").textContent = pickup || "Choose pickup";
   $("toText").textContent = dropoff || "Choose destination";
@@ -146,7 +154,8 @@ $("bookingForm").addEventListener("submit", async event => {
     });
     const data = await response.json();
     if (!response.ok) throw Error(data.error || "Could not save your request.");
-    result.innerHTML = `<strong>Request received · ${data.booking_ref}</strong><br>Estimated fare: ₹${Number(data.estimated_fare_inr).toLocaleString("en-IN")} · The operator will confirm your ride.<br><a class="track-result-link" href="/track?ref=${encodeURIComponent(data.booking_ref)}">Track this booking →</a>`;
+    const arrivalText = data.dropoff_time ? " · Traffic-aware drop-off around " + new Date(data.dropoff_time).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit" }) : "";
+    result.innerHTML = `<strong>Request received · ${data.booking_ref}</strong><br>Estimated fare: ₹${Number(data.estimated_fare_inr).toLocaleString("en-IN")}${arrivalText} · The operator will confirm your ride.<br><a class="track-result-link" href="/track?ref=${encodeURIComponent(data.booking_ref)}">Track this booking →</a>`;
     event.currentTarget.reset();
     trip = "airport";
     car = "sedan";

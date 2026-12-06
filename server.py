@@ -3,9 +3,10 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, hmac, json, math, os, re, secrets, sqlite3, time
-from datetime import datetime, date, time as dt_time, timedelta
+from datetime import datetime, date, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, parse_qs
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("CAB_DB", ROOT / "cab_booking.sqlite"))
@@ -13,6 +14,8 @@ PORT = int(os.environ.get("PORT", "8000"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
 ADMIN_PASSWORD = os.environ.get("CAB_ADMIN_PASSWORD", "")
+GOOGLE_ROUTES_API_KEY = os.environ.get("GOOGLE_ROUTES_API_KEY", "").strip()
+GOOGLE_MAPS_JS_KEY = os.environ.get("GOOGLE_MAPS_JS_KEY", "").strip()
 LOCAL_TZ = ZoneInfo("Asia/Kolkata")
 FARE_RULES = {"sedan": {"base": 100, "city_per_km": 24, "outstation_per_km": 14}, "suv": {"base": 115, "city_per_km": 28, "outstation_per_km": 19}, "ev": {"base": 100, "city_per_km": 24, "outstation_per_km": 15}}
 LOCATION_COORDS = {"Indiranagar": (12.9784,77.6408), "MG Road": (12.9756,77.6066), "Koramangala": (12.9352,77.6245), "Whitefield": (12.9698,77.75), "Electronic City": (12.8399,77.677), "Jayanagar": (12.925,77.5938), "Majestic": (12.9767,77.5713), "Yeshwanthpur": (13.0285,77.5407), "Hebbal": (13.0358,77.597), "Kempegowda International Airport": (13.1986,77.7066), "Mysuru": (12.2958,76.6394), "Coorg": (12.3375,75.8069), "Chennai": (13.0827,80.2707)}
@@ -23,7 +26,22 @@ if not ADMIN_PASSWORD or not SESSION_SECRET:
 SCHEMA = (ROOT / "schema.sql").read_text()
 con = sqlite3.connect(DB)
 con.executescript(SCHEMA)
+booking_columns = {row[1] for row in con.execute("PRAGMA table_info(bookings)")}
+for column, declaration in {
+    "pickup_lat": "REAL",
+    "pickup_lon": "REAL",
+    "dropoff_lat": "REAL",
+    "dropoff_lon": "REAL",
+    "pickup_zone": "TEXT",
+    "dropoff_zone": "TEXT",
+    "route_provider": "TEXT",
+}.items():
+    if column not in booking_columns:
+        con.execute(f"ALTER TABLE bookings ADD COLUMN {column} {declaration}")
 con.close()
+
+ZONE_ORIGIN = (12.9716, 77.5946)
+ZONE_RADIUS_M = 600
 
 
 def connect():
@@ -44,15 +62,162 @@ def booking_window(row):
     return start,end
 
 
-def route_distance_km(pickup, dropoff):
-    if pickup not in LOCATION_COORDS or dropoff not in LOCATION_COORDS:
-        raise ValueError("Choose a pickup and destination from the listed locations.")
-    lat1, lon1 = LOCATION_COORDS[pickup]
-    lat2, lon2 = LOCATION_COORDS[dropoff]
+def normalize_point(value):
+    try:
+        lat, lon = float(value["lat"]), float(value["lon"])
+    except (TypeError, ValueError, KeyError, IndexError):
+        raise ValueError("Choose a listed place, use device location, or pin a point on the map.")
+    if not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90 or not -180 <= lon <= 180:
+        raise ValueError("The selected map point is not valid.")
+    return (lat, lon)
+
+
+def resolve_booking_point(data, prefix, label):
+    provided = data.get(f"{prefix}_coordinates")
+    if provided:
+        return normalize_point(provided)
+    if label in LOCATION_COORDS:
+        return LOCATION_COORDS[label]
+    raise ValueError("Choose a listed place, use device location, or pin a point on the map.")
+
+
+def haversine_km(start, end):
+    lat1, lon1 = start
+    lat2, lon2 = end
     radians = math.pi / 180
     dlat, dlon = (lat2-lat1)*radians, (lon2-lon1)*radians
     a = math.sin(dlat/2)**2 + math.cos(lat1*radians)*math.cos(lat2*radians)*math.sin(dlon/2)**2
-    return max(3, round(6371 * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a)) * 1.28))
+    return 6371 * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+
+
+def zone_for_point(point):
+    if haversine_km(ZONE_ORIGIN, point) > 45:
+        return None
+    lat, lon = point
+    lat0, lon0 = ZONE_ORIGIN
+    earth_m = 6371000
+    x = earth_m * math.radians(lon-lon0) * math.cos(math.radians(lat0))
+    y = earth_m * math.radians(lat-lat0)
+    size = ZONE_RADIUS_M
+    qf = (math.sqrt(3) / 3 * x - y / 3) / size
+    rf = (2 / 3 * y) / size
+    xf, zf, yf = qf, rf, -qf-rf
+    rx, ry, rz = round(xf), round(yf), round(zf)
+    dx, dy, dz = abs(rx-xf), abs(ry-yf), abs(rz-zf)
+    if dx > dy and dx > dz:
+        rx = -ry-rz
+    elif dy > dz:
+        ry = -rx-rz
+    else:
+        rz = -rx-ry
+    q, r = rx, rz
+    center_x = size * math.sqrt(3) * (q + r / 2)
+    center_y = size * 1.5 * r
+
+    def latlon(x_m, y_m):
+        return [
+            lat0 + math.degrees(y_m / earth_m),
+            lon0 + math.degrees(x_m / (earth_m * math.cos(math.radians(lat0))))
+        ]
+
+    boundary = []
+    for i in range(6):
+        angle = math.radians(30 + i * 60)
+        boundary.append(latlon(center_x + size * math.cos(angle), center_y + size * math.sin(angle)))
+    return {"zone_id": f"BLR-Q{q}-R{r}", "boundary": boundary}
+
+
+def normalize_departure_time(value):
+    if value:
+        try:
+            departure = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("Choose a valid pickup date and time.")
+        if departure.tzinfo is None:
+            departure = departure.replace(tzinfo=LOCAL_TZ)
+    else:
+        departure = datetime.now(LOCAL_TZ)
+    now = datetime.now(LOCAL_TZ)
+    if departure < now:
+        departure = now
+    return departure.astimezone(timezone.utc)
+
+
+def _google_route(start, end, departure):
+    payload = json.dumps({
+        "origin": {"location": {"latLng": {"latitude": start[0], "longitude": start[1]}}},
+        "destination": {"location": {"latLng": {"latitude": end[0], "longitude": end[1]}}},
+        "travelMode": "DRIVE",
+        "routingPreference": "TRAFFIC_AWARE_OPTIMAL",
+        "departureTime": departure.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "trafficModel": "BEST_GUESS",
+        "polylineQuality": "OVERVIEW"
+    }).encode()
+    request = Request(
+        "https://routes.googleapis.com/directions/v2:computeRoutes",
+        data=payload,
+        headers={
+            "X-Goog-Api-Key": GOOGLE_ROUTES_API_KEY,
+            "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.staticDuration,routes.polyline.encodedPolyline",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    with urlopen(request, timeout=8) as response:
+        body = json.loads(response.read(500_000))
+    route = body["routes"][0]
+    duration_seconds = float(str(route["duration"]).removesuffix("s"))
+    static_seconds = float(str(route["staticDuration"]).removesuffix("s"))
+    encoded_polyline = route["polyline"]["encodedPolyline"]
+    if not encoded_polyline:
+        raise ValueError("The routing provider returned no route.")
+    arrival = departure + timedelta(seconds=duration_seconds)
+    return {
+        "distance_km": route["distanceMeters"] / 1000,
+        "duration_minutes": duration_seconds / 60,
+        "static_duration_minutes": static_seconds / 60,
+        "traffic_delay_minutes": max(0, duration_seconds-static_seconds) / 60,
+        "departure_time": departure.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "dropoff_time": arrival.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "encoded_polyline": encoded_polyline,
+        "routed": True,
+        "traffic_aware": True,
+        "route_provider": "Google Maps Routes API"
+    }
+
+
+def route_details(start, end, departure_time=None, google_map_ready=False):
+    start = normalize_point({"lat": start[0], "lon": start[1]})
+    end = normalize_point({"lat": end[0], "lon": end[1]})
+    departure = normalize_departure_time(departure_time)
+    route = None
+    if GOOGLE_ROUTES_API_KEY and GOOGLE_MAPS_JS_KEY and google_map_ready:
+        try:
+            route = _google_route(start, end, departure)
+        except Exception:
+            route = None
+    if route is None:
+        route = {
+            "distance_km": max(3, round(haversine_km(start, end) * 1.28, 1)),
+            "duration_minutes": None,
+            "static_duration_minutes": None,
+            "traffic_delay_minutes": None,
+            "departure_time": departure.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "dropoff_time": None,
+            "encoded_polyline": None,
+            "routed": False,
+            "traffic_aware": False,
+            "route_provider": None
+        }
+    route["routing_enabled"] = bool(GOOGLE_ROUTES_API_KEY and GOOGLE_MAPS_JS_KEY)
+    route["pickup_zone"] = zone_for_point(start)
+    route["dropoff_zone"] = zone_for_point(end)
+    return route
+
+
+def is_airport_point(label, point):
+    airport = LOCATION_COORDS["Kempegowda International Airport"]
+    return "Kempegowda International Airport" in label or haversine_km(airport, point) <= 1.5
 
 
 def signed_session(expiry):
@@ -102,6 +267,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/api/health": return self.send_json(200, {"ok":True})
+        if path == "/api/map-config":
+            return self.send_json(200, {
+                "maps_js_key": GOOGLE_MAPS_JS_KEY,
+                "traffic_routing_enabled": bool(GOOGLE_ROUTES_API_KEY and GOOGLE_MAPS_JS_KEY),
+                "route_provider": "Google Maps Routes API"
+            })
         if path == "/api/admin/bookings":
             if not self.require_admin(): return
             with connect() as db:
@@ -136,12 +307,22 @@ class Handler(BaseHTTPRequestHandler):
     def serve_file(self, path):
         if not path.is_file(): return self.send_json(404,{"error":"Not found"})
         body = path.read_bytes(); typ = "text/html; charset=utf-8" if path.suffix==".html" else "text/css; charset=utf-8" if path.suffix==".css" else "text/javascript; charset=utf-8" if path.suffix==".js" else "application/manifest+json" if path.name=="manifest.webmanifest" else "image/svg+xml" if path.suffix==".svg" else "application/octet-stream"
-        self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Content-Length",str(len(body))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' https://cdn.jsdelivr.net; script-src 'self' https://cdn.jsdelivr.net; img-src 'self' data: https://cdn.jsdelivr.net https://tile.openstreetmap.org; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
+        self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Content-Length",str(len(body))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; script-src 'self' https://cdn.jsdelivr.net https://maps.googleapis.com https://maps.gstatic.com; img-src 'self' data: https://cdn.jsdelivr.net https://tile.openstreetmap.org https://*.googleapis.com https://*.gstatic.com; connect-src 'self' https://maps.googleapis.com https://routes.googleapis.com https://*.googleapis.com https://*.gstatic.com; font-src 'self' data: https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
 
     def do_POST(self):
         path = urlparse(self.path).path
         try: data = self.body()
         except Exception as e: return self.send_json(400,{"error":str(e)})
+        if path == "/api/route":
+            try:
+                start = normalize_point(data.get("pickup_coordinates"))
+                end = normalize_point(data.get("dropoff_coordinates"))
+                if haversine_km(start, end) < 0.05:
+                    return self.send_json(400, {"error": "Choose different pickup and drop-off points."})
+                route = route_details(start, end, data.get("departure_time"), data.get("google_map_ready") is True)
+                return self.send_json(200, route)
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
         if path == "/api/bookings/track":
             ref = str(data.get("booking_ref", "")).strip().upper()
             phone = re.sub(r"[\s()\-]", "", str(data.get("phone", "")))
@@ -178,11 +359,16 @@ class Handler(BaseHTTPRequestHandler):
                     return_date=date.fromisoformat(return_at)
                     if return_date <= pickup_dt.date(): return self.send_json(400,{"error":"Return date must be after the pickup date."})
                 pickup=str(data["pickup"]).strip()[:200]; dropoff=str(data["dropoff"]).strip()[:200]
-                if data["trip_type"]=="airport" and "Kempegowda International Airport" not in (pickup,dropoff):
+                pickup_point=resolve_booking_point(data,"pickup",pickup)
+                dropoff_point=resolve_booking_point(data,"dropoff",dropoff)
+                if data["trip_type"]=="airport" and not (is_airport_point(pickup,pickup_point) or is_airport_point(dropoff,dropoff_point)):
                     return self.send_json(400,{"error":"Airport trips must start or end at Kempegowda International Airport."})
-                if data["trip_type"]=="outstation" and pickup==dropoff:
+                if haversine_km(pickup_point,dropoff_point) < 0.05:
                     return self.send_json(400,{"error":"Choose different pickup and destination locations."})
-                distance=route_distance_km(pickup,dropoff)
+                departure_at=pickup_dt.replace(tzinfo=LOCAL_TZ).isoformat(timespec="seconds")
+                route=route_details(pickup_point,dropoff_point,departure_at,data.get("google_map_ready") is True)
+                distance=route["distance_km"]
+                stored_distance=round(max(3,haversine_km(pickup_point,dropoff_point)*1.28),1) if route["traffic_aware"] else distance
                 rules=FARE_RULES[data["cab_type"]]
                 if data["trip_type"]=="outstation":
                     billed=max(300, distance*(2 if return_at else 1))
@@ -195,10 +381,15 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("INSERT INTO customers(full_name,phone_e164,email) VALUES(?,?,?) ON CONFLICT(phone_e164) DO UPDATE SET full_name=excluded.full_name,email=COALESCE(excluded.email,customers.email),is_active=1", (customer_name,phone,str(data.get("email","")).strip()[:160] or None))
                     customer_id=db.execute("SELECT customer_id FROM customers WHERE phone_e164=?",(phone,)).fetchone()[0]
                     ref="SR-"+secrets.token_hex(8).upper()
-                    cur=db.execute("""INSERT INTO bookings(booking_ref,customer_id,pickup_text,dropoff_text,trip_type,cab_type,scheduled_at,return_at,estimated_distance_km,estimated_fare_inr,customer_note,privacy_consent_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))""", (ref,customer_id,pickup,dropoff,data["trip_type"],data["cab_type"],pickup_dt.isoformat(timespec="minutes"),return_at,distance,fare,str(data.get("note","")).strip()[:500] or None))
+                    cur=db.execute("""INSERT INTO bookings(booking_ref,customer_id,pickup_text,dropoff_text,pickup_lat,pickup_lon,dropoff_lat,dropoff_lon,pickup_zone,dropoff_zone,route_provider,trip_type,cab_type,scheduled_at,return_at,estimated_distance_km,estimated_fare_inr,customer_note,privacy_consent_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))""",
+                        (ref,customer_id,pickup,dropoff,pickup_point[0],pickup_point[1],dropoff_point[0],dropoff_point[1],
+                         route["pickup_zone"]["zone_id"] if route["pickup_zone"] else None,
+                         route["dropoff_zone"]["zone_id"] if route["dropoff_zone"] else None,route["route_provider"],
+                         data["trip_type"],data["cab_type"],pickup_dt.isoformat(timespec="minutes"),return_at,stored_distance,fare,
+                         str(data.get("note","")).strip()[:500] or None))
                     db.execute("INSERT INTO booking_events(booking_id,event_type,message) VALUES(?,?,?)",(cur.lastrowid,"requested","Ride request received. The operator will review and confirm it."))
-                return self.send_json(201,{"booking_ref":ref,"booking_id":cur.lastrowid,"status":"requested","estimated_fare_inr":fare})
+                return self.send_json(201,{"booking_ref":ref,"booking_id":cur.lastrowid,"status":"requested","estimated_fare_inr":fare,"estimated_distance_km":distance,"route_provider":route["route_provider"],"dropoff_time":route["dropoff_time"],"traffic_delay_minutes":route["traffic_delay_minutes"]})
             except (sqlite3.Error,ValueError,OverflowError): return self.send_json(400,{"error":"Could not save booking. Check the details and try again."})
         if path == "/api/admin/login":
             if not hmac.compare_digest(str(data.get("password","")),ADMIN_PASSWORD): return self.send_json(401,{"error":"Password did not match."})

@@ -6,7 +6,8 @@ A responsive cab booking website with an installable customer PWA and a private 
 
 - Customer booking for Bengaluru local rides, Kempegowda airport transfers in either direction, and outstation trips
 - Sedan, SUV and electric sedan choices, date/time selection, optional outstation return date, an upfront estimate, and an interactive pickup/drop-off map
-- Server-side route estimate and fare calculation for the built-in location list
+- Customer-initiated device location, map-pinned drop-off points, Bengaluru hex-zone IDs, and traffic-aware route/ETA estimates when Google Maps keys are configured
+- Server-side fare calculation using the selected driving route when available; an explicitly approximate estimate remains available until maps are configured
 - Booking reference and phone based ride lookup, including status updates and assigned driver/vehicle details
 - Responsive operator portal with password sign-in, booking queue, customer list, driver and vehicle entry, driver assignment, status changes, and final fare entry
 - SQLite schema for customers, drivers, vehicles, bookings and a booking event timeline
@@ -31,10 +32,23 @@ To add demo data, stop the server and run `python3 seed_demo.py`. Demo rows use 
 
 ## Deployment configuration
 
-The included Dockerfile and Railway configuration expect a persistent volume mounted at `/data`. Configure `CAB_ADMIN_PASSWORD` and `CAB_SESSION_SECRET` as private environment variables. The container uses `CAB_DB=/data/cab_booking.sqlite`, listens on `0.0.0.0:8000`, and enables secure cookies. Keep the database on persistent storage and set up encrypted backups before accepting real bookings.
+The included Dockerfile and Railway configuration expect a persistent volume mounted at `/data`. Configure `CAB_ADMIN_PASSWORD` and `CAB_SESSION_SECRET` as private environment variables. For maps, add two separate Google keys:
 
-## Estimate and service limits
+- `GOOGLE_MAPS_JS_KEY`: browser key restricted to your website’s HTTP referrers and the Maps JavaScript API.
+- `GOOGLE_ROUTES_API_KEY`: server-only key restricted to the Routes API. Never expose this key in the page.
 
-The booking map uses Leaflet with OpenStreetMap raster tiles and visible attribution. Route distance is a straight-line estimate multiplied by a simple road factor using the built-in place list; the line on the map is not navigation or a road route. Standard OpenStreetMap tiles are best-effort and have no service-level guarantee. Follow the tile usage policy and switch to a commercial or self-hosted provider if usage grows. Outstation return bookings bill estimated distance in both directions, with the minimum kilometre charge and driver allowance reflected in the displayed estimate; tolls and final fare remain subject to operator confirmation. Airport transfers include a fixed estimate allowance. The operator confirms the ride and final fare.
+The container uses `CAB_DB=/data/cab_booking.sqlite`, listens on `0.0.0.0:8000`, and enables secure cookies. Keep the database on persistent storage and set up encrypted backups before accepting real bookings.
 
-This build does not include payment processing, a maps provider, SMS/WhatsApp notifications, real-time driver GPS, a separate driver login, or an automatic dispatch service. The customer interface is an installable web app rather than a native iOS/Android app. Before opening public bookings, confirm the business tariff, permits, data retention policy and privacy terms, and deploy with HTTPS and persistent storage. Do not commit environment secrets or the SQLite database.
+## Maps, traffic and fares
+
+The booking page uses Google Maps when `GOOGLE_MAPS_JS_KEY` is configured, and sends route requests from the server to Google Routes when both keys are configured. Requests use traffic-aware routing for the selected pickup time. The map shows the route, distance, estimated travel time, expected drop-off time and pickup/drop-off hex zones. Near-term pickup times use more current traffic data; farther-future trips lean more on historical patterns. An ETA is an estimate, not a guarantee.
+
+Google Maps JavaScript and traffic-aware Routes requests require billing. Traffic-aware route requests use a higher-priced Routes API tier than traffic-unaware requests. Set API restrictions, daily quotas and budget alerts in Google Cloud before enabling the keys. If the keys are missing or the provider is unavailable, the site clearly labels the fare as approximate and shows a dashed straight-line preview. It does not send route data to another map provider.
+
+When Google Maps is not configured, the page uses Leaflet with OpenStreetMap raster tiles and visible attribution. Standard OSM tiles are best-effort and have no service-level guarantee. Outstation return bookings bill the estimated one-way route distance in both directions, with the minimum kilometre charge and driver allowance reflected in the estimate; tolls and final fare remain subject to operator confirmation. Airport transfers include a fixed estimate allowance.
+
+The database stores customer-selected coordinates and Bengaluru hex-zone IDs to help the operator locate stops and group them for analysis. It does not store Google route geometry or Google route duration. The customer name, phone and email are not sent to Google Maps. Device location is read only after the customer taps the location button.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how this single-service feedback pilot maps to the service sketch and a staged path toward driver dispatch, notifications, trip history and payments.
+
+The customer interface is an installable web app rather than a native iOS/Android app. Before opening public bookings, confirm the business tariff, permits, data retention policy and privacy terms, and deploy with HTTPS and persistent storage. Do not commit environment secrets or the SQLite database.
