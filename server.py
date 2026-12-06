@@ -136,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_file(self, path):
         if not path.is_file(): return self.send_json(404,{"error":"Not found"})
         body = path.read_bytes(); typ = "text/html; charset=utf-8" if path.suffix==".html" else "text/css; charset=utf-8" if path.suffix==".css" else "text/javascript; charset=utf-8" if path.suffix==".js" else "application/manifest+json" if path.name=="manifest.webmanifest" else "image/svg+xml" if path.suffix==".svg" else "application/octet-stream"
-        self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Content-Length",str(len(body))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
+        self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Content-Length",str(len(body))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' https://cdn.jsdelivr.net; script-src 'self' https://cdn.jsdelivr.net; img-src 'self' data: https://cdn.jsdelivr.net https://tile.openstreetmap.org; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
 
     def do_POST(self):
         path = urlparse(self.path).path

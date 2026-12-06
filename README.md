@@ -5,7 +5,7 @@ A responsive cab booking website with an installable customer PWA and a private 
 ## What is included
 
 - Customer booking for Bengaluru local rides, Kempegowda airport transfers in either direction, and outstation trips
-- Sedan, SUV and electric sedan choices, date/time selection, optional outstation return date, and an upfront estimate
+- Sedan, SUV and electric sedan choices, date/time selection, optional outstation return date, an upfront estimate, and an interactive pickup/drop-off map
 - Server-side route estimate and fare calculation for the built-in location list
 - Booking reference and phone based ride lookup, including status updates and assigned driver/vehicle details
 - Responsive operator portal with password sign-in, booking queue, customer list, driver and vehicle entry, driver assignment, status changes, and final fare entry
@@ -35,6 +35,6 @@ The included Dockerfile and Railway configuration expect a persistent volume mou
 
 ## Estimate and service limits
 
-Route distance is a straight-line estimate multiplied by a simple road factor using the built-in place list. It is not navigation or a maps route. Outstation return bookings bill estimated distance in both directions, with the minimum kilometre charge and driver allowance reflected in the displayed estimate; tolls and final fare remain subject to operator confirmation. Airport transfers include a fixed estimate allowance. The operator confirms the ride and final fare.
+The booking map uses Leaflet with OpenStreetMap raster tiles and visible attribution. Route distance is a straight-line estimate multiplied by a simple road factor using the built-in place list; the line on the map is not navigation or a road route. Standard OpenStreetMap tiles are best-effort and have no service-level guarantee. Follow the tile usage policy and switch to a commercial or self-hosted provider if usage grows. Outstation return bookings bill estimated distance in both directions, with the minimum kilometre charge and driver allowance reflected in the displayed estimate; tolls and final fare remain subject to operator confirmation. Airport transfers include a fixed estimate allowance. The operator confirms the ride and final fare.
 
 This build does not include payment processing, a maps provider, SMS/WhatsApp notifications, real-time driver GPS, a separate driver login, or an automatic dispatch service. The customer interface is an installable web app rather than a native iOS/Android app. Before opening public bookings, confirm the business tariff, permits, data retention policy and privacy terms, and deploy with HTTPS and persistent storage. Do not commit environment secrets or the SQLite database.
