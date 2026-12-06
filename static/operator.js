@@ -77,6 +77,26 @@ function renderBookings(root) {
     </tr>`;
   }).join("")}</tbody></table></div>`;
 
+  root.querySelectorAll("tbody tr").forEach((row, index) => {
+    const booking = cache.bookings[index];
+    if (!booking || !Number.isFinite(Number(booking.pickup_lat)) || !Number.isFinite(Number(booking.pickup_lon)) ||
+        !Number.isFinite(Number(booking.dropoff_lat)) || !Number.isFinite(Number(booking.dropoff_lon))) return;
+    const cell = row.children[2];
+    const details = document.createElement("small");
+    details.textContent = "Zones: " + (booking.pickup_zone || "—") + " → " + (booking.dropoff_zone || "—");
+    cell.append(document.createElement("br"), details, document.createElement("br"));
+    const link = document.createElement("a");
+    const target = new URL("https://www.google.com/maps/dir/");
+    target.searchParams.set("api", "1");
+    target.searchParams.set("origin", Number(booking.pickup_lat) + "," + Number(booking.pickup_lon));
+    target.searchParams.set("destination", Number(booking.dropoff_lat) + "," + Number(booking.dropoff_lon));
+    link.href = target.toString();
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Open route in Google Maps";
+    cell.append(link);
+  });
+
   root.querySelectorAll(".save-final").forEach(button => button.onclick = async () => {
     const input = root.querySelector(`[data-fare="${button.dataset.booking}"]`);
     if (input.value === "") { $("dashError").textContent = "Enter the final fare in rupees."; return; }
