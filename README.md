@@ -9,10 +9,10 @@ A responsive cab booking website with an installable customer PWA and a private 
 - Customer-initiated device location, map-pinned drop-off points, Bengaluru hex-zone IDs, and traffic-aware route/ETA estimates when Google Maps keys are configured
 - Server-side fare calculation using the selected driving route when available; an explicitly approximate estimate remains available until maps are configured
 - Booking reference and phone based ride lookup, including status updates and assigned driver/vehicle details
-- Responsive operator portal with password sign-in, booking queue, customer list, driver and vehicle entry, driver assignment, status changes, and final fare entry
+- Responsive operator portal with password sign-in, booking queue, customer list, driver and vehicle entry, driver assignment, status changes, final fare entry, and one-time staff driver access-code issue/reset
 - SQLite schema for customers, drivers, vehicles, bookings and a booking event timeline
 - Repeatable fake customer, driver, vehicle and ride records for checking the operator screens
-- Installable progressive web app shell with offline page caching; booking submission requires a live connection
+- Separate installable customer and driver web app entry points with offline page caching; booking submission and ride updates require a live connection
 
 ## Start locally
 
@@ -26,7 +26,7 @@ export CAB_SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_url
 python3 server.py
 ```
 
-Open `http://127.0.0.1:8000` for customer bookings, `/track` for ride lookup and `/operator` for the operator desk. The database file `cab_booking.sqlite` is created in this folder on first run. Back it up securely.
+Open `http://127.0.0.1:8000` for customer bookings, `/track` for ride lookup, `/operator` for the owner desk and `/driver` for the staff driver ride desk. The operator issues or resets each driver’s one-time access code from the Drivers tab and shares it with that driver out of band. Codes are stored as salted hashes; a reset replaces the previous code. The database file `cab_booking.sqlite` is created in this folder on first run. Back it up securely.
 
 To add demo data, stop the server and run `python3 seed_demo.py`. Demo rows use reserved `.invalid` emails and deliberately non-real phone numbers; they are only for operator screen review. They are excluded from the Docker image.
 
@@ -51,4 +51,4 @@ The database stores customer-selected coordinates and Bengaluru hex-zone IDs to 
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how this single-service feedback pilot maps to the service sketch and a staged path toward driver dispatch, notifications, trip history and payments.
 
-The customer interface is an installable web app rather than a native iOS/Android app. Before opening public bookings, confirm the business tariff, permits, data retention policy and privacy terms, and deploy with HTTPS and persistent storage. Do not commit environment secrets or the SQLite database.
+The customer and driver interfaces are installable web apps rather than native iOS/Android apps. Drivers can see only their assigned active rides, call the passenger, open directions in Google Maps and move a ride from assigned to in progress to completed. The external Maps directions link does not require a Google Maps API key. Driver sign-in uses a 12-hour secure session and a basic per-phone attempt limit. Before opening public bookings, confirm the business tariff, permits, data retention policy and privacy terms, and deploy with HTTPS and persistent storage. Do not commit environment secrets or the SQLite database.

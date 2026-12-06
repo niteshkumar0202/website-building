@@ -1,0 +1,11 @@
+{
+  "name": "Skyrocket Ride Services Driver Desk",
+  "short_name": "Skyrocket Driver",
+  "description": "Staff driver ride desk",
+  "start_url": "/driver",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f7f3",
+  "theme_color": "#0e6b4d",
+  "icons": [{ "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
