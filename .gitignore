@@ -4,3 +4,11 @@ __pycache__/
 *.sqlite-*
 .env
 .env.*
+android/.gradle/
+android/.bubblewrap/
+android/app/build/
+android/build/
+android/*.keystore
+android/*.jks
+android/**/*.keystore
+android/**/*.jks
