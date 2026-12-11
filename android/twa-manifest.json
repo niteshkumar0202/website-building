@@ -1,0 +1,51 @@
+{
+  "packageId": "in.skyrocket.rideservices",
+  "host": "skyrocket-booking-production.up.railway.app",
+  "name": "Skyrocket Ride Services",
+  "launcherName": "Skyrocket",
+  "display": "standalone",
+  "themeColor": "#0E6B4D",
+  "themeColorDark": "#000000",
+  "navigationColor": "#000000",
+  "navigationColorDark": "#000000",
+  "navigationDividerColor": "#000000",
+  "navigationDividerColorDark": "#000000",
+  "backgroundColor": "#F5F8F5",
+  "enableNotifications": false,
+  "startUrl": "/",
+  "iconUrl": "https://skyrocket-booking-production.up.railway.app/static/icon-512.png",
+  "maskableIconUrl": "https://skyrocket-booking-production.up.railway.app/static/icon-512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "android.keystore",
+    "alias": "skyrocket"
+  },
+  "appVersionName": "1",
+  "appVersionCode": 1,
+  "shortcuts": [],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://skyrocket-booking-production.up.railway.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": true
+    }
+  },
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://skyrocket-booking-production.up.railway.app/",
+  "minSdkVersion": 24,
+  "orientation": "default",
+  "fingerprints": [],
+  "additionalTrustedOrigins": [],
+  "retainedBundles": [],
+  "protocolHandlers": [],
+  "fileHandlers": [],
+  "launchHandlerClientMode": "",
+  "displayOverride": [],
+  "appVersion": "1"
+}

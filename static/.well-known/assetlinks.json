@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "in.skyrocket.rideservices",
+      "sha256_cert_fingerprints": [
+        "3B:8B:CE:4A:91:CE:5C:74:EE:85:CB:AF:65:58:52:8A:C1:93:DD:85:D0:65:CF:11:18:CA:FE:13:F8:CC:36:D2"
+      ]
+    }
+  }
+]
