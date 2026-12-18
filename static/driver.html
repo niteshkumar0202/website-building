@@ -17,9 +17,9 @@
   </header>
   <main class="driver-main">
     <section id="loginPanel" class="login-card driver-login">
-      <div class="kicker">STAFF DRIVER SIGN IN</div>
+      <div class="kicker">DRIVER SIGN IN</div>
       <h1>Your ride desk.</h1>
-      <p>Use the phone number and one-time access code given to you by your operator.</p>
+      <p>Use the phone number and one-time access code given to you by your operator. Invited pilot drivers get the ride desk free for two months from first successful sign-in.</p>
       <form id="loginForm">
         <label class="form-field"><span>Driver phone</span><input id="phone" type="tel" inputmode="tel" autocomplete="username" required maxlength="20" placeholder="10 digit phone number"></label>
         <label class="form-field"><span>Access code</span><input id="accessCode" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required minlength="12" maxlength="14" placeholder="12 character code"></label>
@@ -33,6 +33,7 @@
         <div><div class="kicker">YOUR ASSIGNED TRIPS</div><h1>Ride desk</h1><p>Open a ride in Maps for navigation. Trip updates appear for the customer.</p></div>
         <button class="outline-button" id="refresh">↻ Refresh</button>
       </div>
+      <div id="trialNotice" class="driver-trial-notice" hidden role="status"></div>
       <div id="driverError" class="dash-error" role="alert"></div>
       <div id="rideList" class="driver-ride-list" aria-live="polite"></div>
     </section>

@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 let currentTab = "bookings";
-let cache = { bookings: [], drivers: [], customers: [] };
+let cache = { bookings: [], drivers: [], customers: [], driverLeads: [] };
 const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]));
 const transitions = {
   requested: ["confirmed", "cancelled"],
@@ -32,12 +32,13 @@ function showDesk(isIn) {
 async function loadAll() {
   try {
     $("dashError").textContent = "";
-    [cache.bookings, cache.drivers, cache.customers] = await Promise.all([
-      api("/api/admin/bookings"), api("/api/admin/drivers"), api("/api/admin/customers")
+    [cache.bookings, cache.drivers, cache.customers, cache.driverLeads] = await Promise.all([
+      api("/api/admin/bookings"), api("/api/admin/drivers"), api("/api/admin/customers"), api("/api/admin/driver-leads")
     ]);
     $("bookingCount").textContent = cache.bookings.length;
     $("driverCount").textContent = cache.drivers.length;
     $("customerCount").textContent = cache.customers.length;
+    $("driverLeadCount").textContent = cache.driverLeads.length;
     render();
   } catch (error) {
     if (error.message.includes("sign-in")) showDesk(false);
@@ -54,7 +55,7 @@ function renderBookings(root) {
     <th>Request</th><th>Customer</th><th>Route</th><th>Schedule</th><th>Fare</th><th>Driver</th><th>Status / action</th>
   </tr></thead><tbody>${cache.bookings.map(booking => {
     const canAssign = !["in_progress", "completed", "cancelled"].includes(booking.status);
-    const drivers = cache.drivers.filter(driver => driver.is_active && driver.vehicle_id &&
+    const drivers = cache.drivers.filter(driver => driver.is_active && driver.vehicle_id && driver.trial.status !== "expired" &&
       (driver.status === "available" || driver.driver_id === booking.driver_id));
     const assignment = canAssign ? `<div class="operator-action-stack">
       <select class="row-select" data-driver="${booking.booking_id}" aria-label="Assign driver for ${esc(booking.booking_ref)}">
@@ -130,10 +131,11 @@ function renderBookings(root) {
 
 function renderDrivers(root) {
   root.innerHTML = `<div class="dashboard-toolbar"><button class="outline-button" id="addDriver">＋ Add driver</button></div>${cache.drivers.length ? `
-    <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Driver</th><th>Contact</th><th>Licence</th><th>Vehicle</th><th>Status</th><th>Availability</th><th>Driver sign-in</th></tr></thead><tbody>
+    <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Driver</th><th>Contact</th><th>Licence</th><th>Vehicle</th><th>Free trial</th><th>Status</th><th>Availability</th><th>Driver sign-in</th></tr></thead><tbody>
       ${cache.drivers.map(driver => `<tr><td><b>${esc(driver.full_name)}</b><br><small>${esc(driver.employment_type)}</small></td>
       <td>${esc(driver.phone_e164)}</td><td>${esc(driver.license_number)}<br><small>Expires ${esc(driver.license_expiry || "not recorded")}</small></td>
       <td>${esc(driver.registration_number || "—")}<br><small>${esc(driver.make_model || "vehicle not added")}</small></td>
+      <td>${driver.trial.status === "not_enrolled" ? `<button class="row-button enroll-trial" data-id="${driver.driver_id}" ${driver.is_active ? "" : "disabled"}>Enroll in offer</button>` : driver.trial.status === "ready" ? "Starts at first sign-in" : driver.trial.status === "active" ? `Free through ${esc(formatTrialDate(driver.trial.ends_at))}` : `Ended ${esc(formatTrialDate(driver.trial.ends_at))} · paused`}</td>
       <td><span class="status-pill">${esc(driver.status.replaceAll("_", " "))}</span></td><td>${driver.status === "on_trip" ? "Managed by ride status" : `<select class="row-select driver-status" data-id="${driver.driver_id}">
         ${["available", "offline", "inactive"].map(status => `<option ${status === driver.status ? "selected" : ""} value="${status}">${status}</option>`).join("")}</select>`}</td><td><button class="row-button driver-code" data-id="${driver.driver_id}" ${driver.is_active ? "" : "disabled"}>${driver.access_configured ? "Reset code" : "Create code"}</button></td></tr>`).join("")}
     </tbody></table></div>` : '<div class="empty-state"><strong>No drivers added</strong>Add a driver and optional vehicle to begin assigning bookings.</div>'}`;
@@ -144,9 +146,38 @@ function renderDrivers(root) {
       showDriverCode(result.access_code, "Driver sign-in code");
     } catch (error) { $("dashError").textContent = error.message; }
   });
+  root.querySelectorAll(".enroll-trial").forEach(button => button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await api(`/api/admin/drivers/${button.dataset.id}/trial`, { method: "POST", body: "{}" });
+      await loadAll();
+    } catch (error) { $("dashError").textContent = error.message; button.disabled = false; }
+  });
   root.querySelectorAll(".driver-status").forEach(select => select.onchange = async () => {
     try {
       await api(`/api/admin/drivers/${select.dataset.id}`, { method: "PATCH", body: JSON.stringify({ status: select.value }) });
+      await loadAll();
+    } catch (error) { $("dashError").textContent = error.message; }
+  });
+}
+
+function formatTrialDate(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeZone: "Asia/Kolkata" }).format(date);
+}
+
+function renderDriverLeads(root) {
+  if (!cache.driverLeads.length) {
+    root.innerHTML = '<div class="empty-state"><strong>No driver enquiries yet</strong>New pilot invite requests from the driver page will appear here.</div>';
+    return;
+  }
+  root.innerHTML = `<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Driver</th><th>Contact</th><th>Cab / vehicle</th><th>Area</th><th>Received</th><th>Follow-up</th></tr></thead><tbody>
+    ${cache.driverLeads.map(lead => `<tr><td><b>${esc(lead.full_name)}</b><br><small>Enquiry #${Number(lead.lead_id)}</small></td><td><a href="tel:${esc(String(lead.phone_e164).replace(/[^+\d]/g, ""))}">${esc(lead.phone_e164)}</a></td><td>${esc(lead.vehicle_type.toUpperCase())}<br><small>${esc(lead.vehicle_status.replaceAll("_", " "))}</small></td><td>${esc(lead.area)}</td><td>${esc(formatTrialDate(lead.created_at))}</td><td><select class="row-select driver-lead-status" data-id="${Number(lead.lead_id)}">${[["new","New"],["contacted","Contacted"],["invited","Invited"],["closed","Closed"]].map(([value,label]) => `<option value="${value}" ${lead.status === value ? "selected" : ""}>${label}</option>`).join("")}</select></td></tr>`).join("")}
+    </tbody></table></div>`;
+  root.querySelectorAll(".driver-lead-status").forEach(select => select.onchange = async () => {
+    try {
+      await api(`/api/admin/driver-leads/${select.dataset.id}`, { method: "PATCH", body: JSON.stringify({ status: select.value }) });
       await loadAll();
     } catch (error) { $("dashError").textContent = error.message; }
   });
@@ -180,6 +211,7 @@ function render() {
   const root = $("dashContent");
   if (currentTab === "bookings") renderBookings(root);
   else if (currentTab === "drivers") renderDrivers(root);
+  else if (currentTab === "driver-leads") renderDriverLeads(root);
   else renderCustomers(root);
 }
 
