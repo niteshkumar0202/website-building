@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, hmac, json, math, os, re, secrets, sqlite3, time
 from datetime import datetime, date, time as dt_time, timedelta, timezone
+from calendar import monthrange
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, parse_qs
 from urllib.request import Request, urlopen
@@ -42,6 +43,9 @@ driver_columns = {row[1] for row in con.execute("PRAGMA table_info(drivers)")}
 for column, declaration in {
     "access_code_hash": "TEXT",
     "access_code_salt": "TEXT",
+    "free_trial_eligible": "INTEGER NOT NULL DEFAULT 0",
+    "free_trial_started_at": "TEXT",
+    "free_trial_ends_at": "TEXT",
 }.items():
     if column not in driver_columns:
         con.execute(f"ALTER TABLE drivers ADD COLUMN {column} {declaration}")
@@ -150,6 +154,28 @@ def normalize_departure_time(value):
     return departure.astimezone(timezone.utc)
 
 
+def add_calendar_months(value, months=2):
+    month_index = value.year * 12 + value.month - 1 + months
+    year, month = divmod(month_index, 12)
+    month += 1
+    return value.replace(year=year, month=month, day=min(value.day, monthrange(year, month)[1]))
+
+
+def driver_trial_info(driver):
+    started = driver["free_trial_started_at"]
+    ends = driver["free_trial_ends_at"]
+    if not driver["free_trial_eligible"]:
+        status = "not_enrolled"
+    elif not started or not ends:
+        status = "ready"
+    elif datetime.now(LOCAL_TZ) < datetime.fromisoformat(ends):
+        status = "active"
+    else:
+        status = "expired"
+    return {"status": status, "started_at": started, "ends_at": ends,
+            "service_access": status != "expired"}
+
+
 def _google_route(start, end, departure):
     payload = json.dumps({
         "origin": {"location": {"latLng": {"latitude": start[0], "longitude": start[1]}}},
@@ -244,6 +270,7 @@ def valid_session(cookie):
 
 DRIVER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 DRIVER_LOGIN_ATTEMPTS = {}
+DRIVER_INTEREST_ATTEMPTS = {}
 DRIVER_DUMMY_SALT = hashlib.sha256((SESSION_SECRET + "driver-login").encode()).digest()[:16]
 
 
@@ -288,6 +315,18 @@ def allow_driver_login(phone):
         DRIVER_LOGIN_ATTEMPTS[phone] = (first, attempts)
         return False
     DRIVER_LOGIN_ATTEMPTS[phone] = (first, attempts + 1)
+    return True
+
+
+def allow_driver_interest(phone):
+    now = time.time()
+    first, attempts = DRIVER_INTEREST_ATTEMPTS.get(phone, (now, 0))
+    if now - first >= 60 * 60:
+        first, attempts = now, 0
+    if attempts >= 8:
+        DRIVER_INTEREST_ATTEMPTS[phone] = (first, attempts)
+        return False
+    DRIVER_INTEREST_ATTEMPTS[phone] = (first, attempts + 1)
     return True
 
 
@@ -348,6 +387,13 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path == "/.well-known/assetlinks.json":
             return self.serve_file(ROOT / "static" / ".well-known" / "assetlinks.json")
+        if path == "/api/driver/profile":
+            driver_id = self.require_driver()
+            if not driver_id: return
+            with connect() as db:
+                driver = db.execute("SELECT full_name,free_trial_eligible,free_trial_started_at,free_trial_ends_at FROM drivers WHERE driver_id=?", (driver_id,)).fetchone()
+            if not driver: return self.send_json(401, {"error": "Driver sign-in required"})
+            return self.send_json(200, {"full_name": driver["full_name"], "trial": driver_trial_info(driver)})
         if path == "/api/driver/assignments":
             driver_id = self.require_driver()
             if not driver_id: return
@@ -376,17 +422,28 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as db:
                 rows = db.execute("""SELECT d.driver_id,d.full_name,d.phone_e164,d.license_number,d.license_expiry,
                     d.vehicle_id,d.employment_type,d.status,d.created_at,d.is_active,
+                    d.free_trial_eligible,d.free_trial_started_at,d.free_trial_ends_at,
                     CASE WHEN d.access_code_hash IS NULL THEN 0 ELSE 1 END AS access_configured,
                     v.registration_number, v.make_model, v.segment, v.fuel_type
                     FROM drivers d LEFT JOIN vehicles v ON v.vehicle_id=d.vehicle_id ORDER BY d.created_at DESC""").fetchall()
-            return self.send_json(200, [dict(r) for r in rows])
+            drivers = []
+            for row in rows:
+                driver = dict(row)
+                driver["trial"] = driver_trial_info(row)
+                drivers.append(driver)
+            return self.send_json(200, drivers)
+        if path == "/api/admin/driver-leads":
+            if not self.require_admin(): return
+            with connect() as db:
+                rows = db.execute("SELECT lead_id,full_name,phone_e164,vehicle_type,vehicle_status,area,status,created_at,privacy_consent_at FROM driver_interest_leads ORDER BY created_at DESC LIMIT 500").fetchall()
+            return self.send_json(200, [dict(row) for row in rows])
         if path == "/api/admin/customers":
             if not self.require_admin(): return
             with connect() as db:
                 rows = db.execute("SELECT customer_id,full_name,phone_e164,email,created_at,is_active FROM customers ORDER BY created_at DESC LIMIT 300").fetchall()
             return self.send_json(200, [dict(r) for r in rows])
-        if path == "/" or path == "/operator" or path == "/privacy" or path == "/track" or path == "/driver":
-            filename = "operator.html" if path == "/operator" else "privacy.html" if path == "/privacy" else "track.html" if path == "/track" else "driver.html" if path == "/driver" else "index.html"
+        if path == "/" or path == "/operator" or path == "/privacy" or path == "/track" or path == "/driver" or path == "/drivers":
+            filename = "operator.html" if path == "/operator" else "privacy.html" if path == "/privacy" else "track.html" if path == "/track" else "driver.html" if path == "/driver" else "drivers.html" if path == "/drivers" else "index.html"
             return self.serve_file(ROOT / "static" / filename)
         if path == "/sw.js": return self.serve_file(ROOT / "static" / "sw.js")
         if path == "/manifest.webmanifest": return self.serve_file(ROOT / "static" / "manifest.webmanifest")
@@ -406,6 +463,31 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try: data = self.body()
         except Exception as e: return self.send_json(400,{"error":str(e)})
+        if path == "/api/driver-interest":
+            full_name = str(data.get("full_name", "")).strip()[:100]
+            phone = re.sub(r"[\s()\-]", "", str(data.get("phone", "")))
+            vehicle_type = str(data.get("vehicle_type", ""))
+            vehicle_status = str(data.get("vehicle_status", ""))
+            area = str(data.get("area", "")).strip()[:100]
+            if not full_name or not re.fullmatch(r"\+?[0-9]{10,15}", phone) or not area:
+                return self.send_json(400, {"error": "Enter your name, a valid mobile number and your Bengaluru area."})
+            if not allow_driver_interest(phone):
+                return self.send_json(429, {"error": "Too many enquiries from this number. Please call 9430357004."})
+            if vehicle_type not in ("sedan", "suv", "ev", "auto", "other") or vehicle_status not in ("own", "attached", "looking"):
+                return self.send_json(400, {"error": "Choose your cab type and vehicle situation."})
+            if data.get("privacy_consent") is not True:
+                return self.send_json(400, {"error": "Please agree to the driver enquiry privacy notice."})
+            try:
+                with connect() as db:
+                    db.execute("""INSERT INTO driver_interest_leads(full_name,phone_e164,vehicle_type,vehicle_status,area,privacy_consent_at)
+                        VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                        ON CONFLICT(phone_e164) DO UPDATE SET full_name=excluded.full_name,vehicle_type=excluded.vehicle_type,
+                        vehicle_status=excluded.vehicle_status,area=excluded.area,status='new',privacy_consent_at=excluded.privacy_consent_at""",
+                        (full_name, phone, vehicle_type, vehicle_status, area))
+                    lead = db.execute("SELECT lead_id FROM driver_interest_leads WHERE phone_e164=?", (phone,)).fetchone()
+                return self.send_json(201, {"ok": True, "lead_id": lead["lead_id"], "message": "Thanks. Skyrocket Ride Services will contact you to review the pilot invite."})
+            except sqlite3.Error:
+                return self.send_json(400, {"error": "We couldn’t save this enquiry. Please call 9430357004."})
         if path == "/api/driver/login":
             phone = re.sub(r"[\s()\-]", "", str(data.get("phone", "")))
             code = normalize_driver_code(data.get("access_code"))
@@ -428,9 +510,20 @@ class Handler(BaseHTTPRequestHandler):
             if not hmac.compare_digest(hash_driver_code(code, salt), expected):
                 return self.send_json(401, {"error": "Phone number or access code is incorrect."})
             DRIVER_LOGIN_ATTEMPTS.pop(rate_key, None)
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                trial_driver = db.execute("SELECT free_trial_eligible,free_trial_started_at,free_trial_ends_at FROM drivers WHERE driver_id=? AND is_active=1", (driver["driver_id"],)).fetchone()
+                if not trial_driver:
+                    return self.send_json(401, {"error": "Driver sign-in required"})
+                if trial_driver["free_trial_eligible"] and not trial_driver["free_trial_started_at"]:
+                    started = datetime.now(LOCAL_TZ)
+                    ends = add_calendar_months(started, 2)
+                    db.execute("UPDATE drivers SET free_trial_started_at=?,free_trial_ends_at=? WHERE driver_id=? AND free_trial_started_at IS NULL", (started.isoformat(timespec="seconds"), ends.isoformat(timespec="seconds"), driver["driver_id"]))
+                    trial_driver = db.execute("SELECT free_trial_eligible,free_trial_started_at,free_trial_ends_at FROM drivers WHERE driver_id=?", (driver["driver_id"],)).fetchone()
+                trial = driver_trial_info(trial_driver)
             token = signed_driver_session(driver["driver_id"], int(time.time()) + 12 * 60 * 60)
             cookie = f"nr_driver={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200" + ("; Secure" if COOKIE_SECURE else "")
-            return self.send_json(200, {"ok": True}, {"Set-Cookie": cookie})
+            return self.send_json(200, {"ok": True, "trial": trial}, {"Set-Cookie": cookie})
         if path == "/api/driver/logout":
             return self.send_json(200, {"ok": True}, {"Set-Cookie": "nr_driver=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" + ("; Secure" if COOKIE_SECURE else "")})
         if path == "/api/route":
@@ -531,6 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(400,{"error":"Enter both vehicle registration and make/model, or leave both blank."})
                 if data.get("employment_type","staff") not in ("staff","contract","owner_driver"):
                     return self.send_json(400,{"error":"Choose a valid employment type."})
+                trial_eligible = data.get("free_trial_eligible") in (True, "true", "1", "on")
                 with connect() as db:
                     if registration and make_model:
                         if data.get("segment","sedan") not in ("sedan","suv","ev","auto","other") or data.get("fuel_type","cng") not in ("petrol","diesel","cng","electric","hybrid","other"):
@@ -541,9 +635,20 @@ class Handler(BaseHTTPRequestHandler):
                         if assigned:return self.send_json(409,{"error":"That vehicle is already assigned to another active driver."})
                     else: vehicle_id=None
                     code, salt, code_hash = new_driver_code()
-                    cur=db.execute("INSERT INTO drivers(full_name,phone_e164,license_number,license_expiry,vehicle_id,employment_type,status,access_code_hash,access_code_salt) VALUES(?,?,?,?,?,?,?,?,?)",(full_name,phone,license_number,data.get("license_expiry") or None,vehicle_id,data.get("employment_type","staff"),"available",code_hash,salt))
+                    cur=db.execute("INSERT INTO drivers(full_name,phone_e164,license_number,license_expiry,vehicle_id,employment_type,status,access_code_hash,access_code_salt,free_trial_eligible) VALUES(?,?,?,?,?,?,?,?,?,?)",(full_name,phone,license_number,data.get("license_expiry") or None,vehicle_id,data.get("employment_type","staff"),"available",code_hash,salt,int(trial_eligible)))
                 return self.send_json(201,{"driver_id":cur.lastrowid,"access_code":code})
             except (sqlite3.Error,ValueError,KeyError): return self.send_json(400,{"error":"Could not add driver. Check required fields and unique phone/licence/registration."})
+        trial_match = re.fullmatch(r"/api/admin/drivers/(\d+)/trial", path)
+        if trial_match:
+            if not self.require_admin(): return
+            try: driver_id = int(trial_match.group(1))
+            except ValueError: return self.send_json(400, {"error": "Driver not found."})
+            with connect() as db:
+                driver = db.execute("SELECT free_trial_eligible,free_trial_started_at,is_active FROM drivers WHERE driver_id=?", (driver_id,)).fetchone()
+                if not driver or not driver["is_active"]: return self.send_json(404, {"error": "Active driver not found."})
+                if driver["free_trial_started_at"]: return self.send_json(409, {"error": "This driver has already used the two-month trial."})
+                db.execute("UPDATE drivers SET free_trial_eligible=1 WHERE driver_id=?", (driver_id,))
+            return self.send_json(200, {"ok": True, "status": "ready"})
         m = re.fullmatch(r"/api/admin/drivers/(\d+)/access-code", path)
         if m:
             if not self.require_admin(): return
@@ -606,8 +711,9 @@ class Handler(BaseHTTPRequestHandler):
                     if booking["status"]=="in_progress":return self.send_json(409,{"error":"A ride in progress can’t be reassigned."})
                     try: driver_id=int(driver)
                     except (TypeError,ValueError): return self.send_json(400,{"error":"Choose an available driver."})
-                    d=db.execute("SELECT driver_id,vehicle_id,status,full_name FROM drivers WHERE driver_id=? AND is_active=1",(driver_id,)).fetchone()
+                    d=db.execute("SELECT driver_id,vehicle_id,status,full_name,free_trial_eligible,free_trial_started_at,free_trial_ends_at FROM drivers WHERE driver_id=? AND is_active=1",(driver_id,)).fetchone()
                     if not d:return self.send_json(400,{"error":"Driver not found or inactive."})
+                    if driver_trial_info(d)["status"] == "expired":return self.send_json(409,{"error":"This driver's free trial has ended; discuss continued access before assigning another ride."})
                     if not d["vehicle_id"]:return self.send_json(400,{"error":"Assign a vehicle to this driver first."})
                     if d["status"]!="available":return self.send_json(409,{"error":"This driver is not marked available."})
                     start,end=booking_window(booking)
@@ -651,6 +757,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(409,{"error":"Mark a booking as in progress to set a driver on trip."})
                 cur=db.execute("UPDATE drivers SET status=?,is_active=? WHERE driver_id=?",(status,0 if status=="inactive" else 1,int(m.group(1))))
             return self.send_json(200,{"ok":True}) if cur.rowcount else self.send_json(404,{"error":"Driver not found"})
+        lead_match = re.fullmatch(r"/api/admin/driver-leads/(\d+)", path)
+        if lead_match:
+            status = data.get("status")
+            if status not in ("new", "contacted", "invited", "closed"):
+                return self.send_json(400, {"error": "Choose a valid enquiry status."})
+            with connect() as db:
+                cur = db.execute("UPDATE driver_interest_leads SET status=? WHERE lead_id=?", (status, int(lead_match.group(1))))
+            return self.send_json(200, {"ok": True, "status": status}) if cur.rowcount else self.send_json(404, {"error": "Driver enquiry not found."})
         return self.send_json(404,{"error":"Not found"})
 
 if __name__ == "__main__":

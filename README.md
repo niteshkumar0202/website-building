@@ -26,7 +26,9 @@ export CAB_SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_url
 python3 server.py
 ```
 
-Open `http://127.0.0.1:8000` for customer bookings, `/track` for ride lookup, `/operator` for the owner desk and `/driver` for the staff driver ride desk. The operator issues or resets each driver’s one-time access code from the Drivers tab and shares it with that driver out of band. Codes are stored as salted hashes; a reset replaces the previous code. The database file `cab_booking.sqlite` is created in this folder on first run. Back it up securely.
+Open `http://127.0.0.1:8000` for customer bookings, `/track` for ride lookup, `/drivers` for driver pilot enquiries, `/operator` for the owner desk and `/driver` for driver sign-in. Driver enquiries are stored with a consent timestamp and reviewed from the operator desk’s Driver enquiries tab. The operator creates driver accounts and shares each one-time access code out of band. Codes are stored as salted hashes; a reset replaces the previous code. The database file `cab_booking.sqlite` is created in this folder on first run. Back it up securely.
+
+To enroll a driver in the two-month free driver desk pilot, leave the offer checkbox selected when creating an account or use **Enroll in offer** in the Drivers tab. The two calendar months start at first successful sign-in in Asia/Kolkata time. No automatic payment is taken. When the trial ends, new trip assignments pause; rides already assigned remain available to complete. Contact Skyrocket at 9430357004 to discuss continued access.
 
 To add demo data, stop the server and run `python3 seed_demo.py`. Demo rows use reserved `.invalid` emails and deliberately non-real phone numbers; they are only for operator screen review. They are excluded from the Docker image.
 

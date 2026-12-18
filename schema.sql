@@ -30,9 +30,26 @@ CREATE TABLE IF NOT EXISTS drivers (
     vehicle_id INTEGER REFERENCES vehicles(vehicle_id) ON DELETE SET NULL,
     employment_type TEXT NOT NULL DEFAULT 'staff' CHECK (employment_type IN ('staff','contract','owner_driver')),
     status TEXT NOT NULL DEFAULT 'offline' CHECK (status IN ('offline','available','on_trip','inactive')),
+    free_trial_eligible INTEGER NOT NULL DEFAULT 0 CHECK (free_trial_eligible IN (0,1)),
+    free_trial_started_at TEXT,
+    free_trial_ends_at TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1))
 );
+
+CREATE TABLE IF NOT EXISTS driver_interest_leads (
+    lead_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name TEXT NOT NULL,
+    phone_e164 TEXT NOT NULL UNIQUE,
+    vehicle_type TEXT NOT NULL CHECK (vehicle_type IN ('sedan','suv','ev','auto','other')),
+    vehicle_status TEXT NOT NULL CHECK (vehicle_status IN ('own','attached','looking')),
+    area TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','contacted','invited','closed')),
+    privacy_consent_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_driver_interest_status ON driver_interest_leads(status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS bookings (
     booking_id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0e6b4d">
+  <meta name="description" content="Apply for Skyrocket Ride Services' invite-only two-month free driver ride desk pilot in Bengaluru.">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <title>Drive with Skyrocket | Bengaluru</title>
+</head>
+<body class="driver-offer-page">
+  <header class="nav">
+    <a class="brand" href="/"><span class="brand-mark">S</span>Skyrocket Ride Services</a>
+    <nav><a href="/driver">Driver sign in</a><a class="nav-operator" href="/">Book a ride ↗</a></nav>
+  </header>
+  <main>
+    <section class="driver-offer-hero">
+      <div class="driver-offer-copy">
+        <div class="kicker"><span></span> BENGALURU DRIVER PILOT</div>
+        <h1>Bring your cab.<br><em>Try the ride desk free.</em></h1>
+        <p class="driver-offer-lead">Invited drivers can use the Skyrocket driver ride desk free for two calendar months, starting with their first successful sign-in.</p>
+        <a class="primary-link" href="#apply">Request a pilot invite <span>↓</span></a>
+        <p class="driver-offer-terms">Invite required. Submitting an enquiry does not guarantee acceptance, trips or earnings. No automatic payment is taken. New trip assignments pause when the free period ends unless continued access is arranged with Skyrocket. Active rides already assigned remain available to complete.</p>
+      </div>
+      <div class="driver-offer-art" aria-hidden="true"><div class="offer-circle">2<span>MONTHS<br>FREE</span></div><div class="offer-road"></div><div class="offer-car"><i></i><i></i><b>S</b></div><div class="offer-route offer-route-a">YOUR RIDES</div><div class="offer-route offer-route-b">BENGALURU</div></div>
+    </section>
+    <section class="driver-offer-benefits">
+      <div><span>01</span><h2>See assigned trips</h2><p>View pickup, drop-off, schedule and passenger details for trips assigned to your account.</p></div>
+      <div><span>02</span><h2>Open the route</h2><p>Send pickup and drop-off directions to Maps from your phone.</p></div>
+      <div><span>03</span><h2>Update ride status</h2><p>Mark a trip started or completed so the operator and customer can follow along.</p></div>
+    </section>
+    <section class="driver-offer-steps">
+      <div class="kicker">HOW TO JOIN</div><h2>A simple, operator-led start.</h2>
+      <div class="steps">
+        <article><div class="step-num">01</div><h3>Send your interest</h3><p>Share a name, phone number, cab type and Bengaluru area.</p></article>
+        <article><div class="step-num">02</div><h3>Talk with our team</h3><p>We review your details and contact you before creating an account.</p></article>
+        <article><div class="step-num">03</div><h3>Sign in and start</h3><p>Accepted drivers receive a one-time code. Your two-month free period starts at first successful sign-in.</p></article>
+      </div>
+    </section>
+    <section class="driver-apply-section" id="apply">
+      <div class="driver-apply-intro"><div class="kicker">REQUEST A PILOT INVITE</div><h2>Tell us a little about yourself.</h2><p>We’ll contact you about eligibility and onboarding. Please don’t submit licence or vehicle documents here; the team can explain what is needed if your enquiry moves forward.</p><p class="driver-support">Prefer to call? <a href="tel:9430357004">9430357004</a></p></div>
+      <form id="driverInterestForm" class="driver-interest-form">
+        <label class="form-field"><span>Full name</span><input name="full_name" autocomplete="name" maxlength="100" required></label>
+        <label class="form-field"><span>Mobile number</span><input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="20" placeholder="+91 98765 43210" required></label>
+        <div class="two-fields">
+          <label class="form-field"><span>Cab type</span><select name="vehicle_type" required><option value="">Choose one</option><option value="sedan">Sedan</option><option value="suv">SUV</option><option value="ev">Electric cab</option><option value="auto">Auto</option><option value="other">Other</option></select></label>
+          <label class="form-field"><span>Vehicle situation</span><select name="vehicle_status" required><option value="">Choose one</option><option value="own">I own the vehicle</option><option value="attached">Vehicle is attached to a fleet</option><option value="looking">I’m looking for a vehicle</option></select></label>
+        </div>
+        <label class="form-field"><span>Bengaluru area</span><input name="area" maxlength="100" placeholder="For example, Whitefield" required></label>
+        <label class="consent"><input type="checkbox" name="privacy_consent" value="true" required><span>I agree that Skyrocket Ride Services may store these details and contact me about this driver pilot enquiry. <a href="/privacy">Privacy notice</a></span></label>
+        <button class="submit-button" type="submit">Request an invite <span>→</span></button>
+        <p id="driverInterestResult" class="driver-interest-result" role="status" aria-live="polite"></p>
+        <small class="driver-interest-note">This form is an enquiry, not a driver account or ride guarantee. There is no fee or automatic charge for the two-month driver desk pilot.</small>
+      </form>
+    </section>
+  </main>
+  <footer><a class="brand" href="/"><span class="brand-mark">S</span>Skyrocket Ride Services</a><span>Support: <a href="tel:9430357004">9430357004</a> · Bengaluru</span><a href="/privacy">Privacy</a><a href="/driver">Driver sign in</a></footer>
+  <script src="/static/driver-interest.js" defer></script>
+</body>
+</html>

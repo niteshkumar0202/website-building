@@ -31,6 +31,22 @@ function dateLabel(value) {
   }).format(date);
 }
 
+function renderTrialNotice(trial) {
+  const notice = $("trialNotice");
+  notice.hidden = true;
+  notice.replaceChildren();
+  $("refresh").hidden = false;
+  if (!trial || trial.status === "not_enrolled") return;
+  notice.hidden = false;
+  if (trial.status === "active") {
+    notice.innerHTML = `<b>Your two-month free driver desk trial is active.</b><span>Started ${esc(dateLabel(trial.started_at))} · free through ${esc(dateLabel(trial.ends_at))}. No automatic payment will be taken.</span>`;
+  } else if (trial.status === "expired") {
+    notice.innerHTML = `<b>Your free driver desk trial has ended.</b><span>No new trips can be assigned after ${esc(dateLabel(trial.ends_at))}. Active rides already assigned remain available to complete. Call <a href="tel:9430357004">9430357004</a> to discuss continuing. No automatic payment was taken.</span>`;
+  } else if (trial.status === "ready") {
+    notice.innerHTML = "<b>Your free two-month period will start at your first successful sign-in.</b>";
+  }
+}
+
 function routeUrl(ride) {
   const url = new URL("https://www.google.com/maps/dir/");
   url.searchParams.set("api", "1");
@@ -42,10 +58,12 @@ function routeUrl(ride) {
   return url.toString();
 }
 
-function renderRides(rides) {
+function renderRides(rides, trialStatus = null) {
   const root = $("rideList");
   if (!rides.length) {
-    root.innerHTML = '<div class="empty-state"><strong>No active rides assigned</strong>When the operator assigns you a ride, it will appear here.</div>';
+    root.innerHTML = trialStatus === "expired"
+      ? '<div class="empty-state"><strong>No active rides assigned</strong>New trip assignments are paused. Call Skyrocket Ride Services at 9430357004 to discuss continued access.</div>'
+      : '<div class="empty-state"><strong>No active rides assigned</strong>When the operator assigns you a ride, it will appear here.</div>';
     return;
   }
   root.innerHTML = rides.map(ride => {
@@ -81,8 +99,10 @@ function renderRides(rides) {
 async function loadRides() {
   try {
     $("driverError").textContent = "";
-    renderRides(await api("/api/driver/assignments"));
+    const profile = await api("/api/driver/profile");
     setSignedIn(true);
+    renderTrialNotice(profile.trial);
+    renderRides(await api("/api/driver/assignments"), profile.trial?.status);
   } catch (error) {
     if (error.message.includes("sign-in")) setSignedIn(false);
     else $("driverError").textContent = error.message;
@@ -112,5 +132,5 @@ $("logout").onclick = async () => {
   $("rideList").replaceChildren();
   setSignedIn(false);
 };
-api("/api/driver/assignments").then(rides => { setSignedIn(true); renderRides(rides); }).catch(() => setSignedIn(false));
+loadRides();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
